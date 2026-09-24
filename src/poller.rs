@@ -85,7 +85,7 @@ struct CodexAuthFile {
 }
 
 #[derive(Clone, Deserialize)]
-struct CodexTokenData {
+pub(crate) struct CodexTokenData {
     access_token: String,
     account_id: Option<String>,
 }
@@ -104,11 +104,9 @@ struct CodexRateLimitDetails {
 #[derive(Deserialize)]
 struct CodexRateLimitWindow {
     used_percent: f64,
-    reset_at: i64,
+    reset_at: Option<i64>,
     limit_window_seconds: Option<u64>,
 }
-
-const CODEX_SESSION_WINDOW_MAX_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Deserialize)]
 struct AntigravityAuthFile {
@@ -297,15 +295,7 @@ fn poll_codex() -> Result<UsageData, PollError> {
         }
     };
 
-    match fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()) {
-        Ok(data) => Ok(data),
-        Err(PollError::AuthRequired) => {
-            cli_refresh_codex_token();
-            let refreshed = read_codex_credentials().ok_or(PollError::TokenExpired)?;
-            fetch_codex_usage(&refreshed.access_token, refreshed.account_id.as_deref())
-        }
-        Err(error) => Err(error),
-    }
+    fetch_codex_usage(&creds.access_token, creds.account_id.as_deref())
 }
 
 fn poll_antigravity() -> Result<UsageData, PollError> {
@@ -434,52 +424,6 @@ fn cli_refresh_wsl_token(distro: &str) {
     wait_for_refresh(&mut child);
 }
 
-fn cli_refresh_codex_token() {
-    let codex_path = resolve_windows_codex_path();
-    let is_cmd = codex_path.to_lowercase().ends_with(".cmd");
-    let is_ps1 = codex_path.to_lowercase().ends_with(".ps1");
-    diagnose::log(format!(
-        "attempting Windows Codex token refresh via {codex_path}"
-    ));
-
-    let args: &[&str] = &["exec", "."];
-
-    let mut cmd = if is_cmd {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/c").arg(&codex_path).args(args);
-        c
-    } else if is_ps1 {
-        let mut c = Command::new("powershell.exe");
-        c.arg("-NoProfile")
-            .arg("-ExecutionPolicy")
-            .arg("Bypass")
-            .arg("-File")
-            .arg(&codex_path)
-            .args(args);
-        c
-    } else {
-        let mut c = Command::new(&codex_path);
-        c.args(args);
-        c
-    };
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(error) => {
-            diagnose::log_error("unable to spawn Windows Codex token refresh", error);
-            return;
-        }
-    };
-
-    wait_for_refresh(&mut child);
-}
-
-/// Spawn a command and wait up to `timeout` for it to finish.
-/// Returns None if the process fails to start or exceeds the deadline.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = cmd.spawn().ok()?;
     let start = std::time::Instant::now();
@@ -551,41 +495,6 @@ fn resolve_windows_claude_path() -> String {
     }
 
     "claude.cmd".to_string()
-}
-
-fn resolve_windows_codex_path() -> String {
-    for name in &["codex.cmd", "codex.ps1", "codex.exe", "codex"] {
-        if Command::new(name)
-            .arg("--version")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return name.to_string();
-        }
-    }
-
-    for name in &["codex.cmd", "codex.ps1", "codex.exe", "codex"] {
-        if let Ok(output) = Command::new("where.exe")
-            .arg(name)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(first_line) = stdout.lines().next() {
-                    let path = first_line.trim().to_string();
-                    if !path.is_empty() {
-                        return path;
-                    }
-                }
-            }
-        }
-    }
-
-    "codex.cmd".to_string()
 }
 
 fn build_agent() -> Result<ureq::Agent, PollError> {
@@ -768,12 +677,12 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
     let mut data = UsageData::default();
 
     if let Some(bucket) = &response.five_hour {
-        data.session.percentage = bucket.utilization;
+        data.session.used_percent = valid_used_percent(bucket.utilization);
         data.session.resets_at = parse_iso8601(bucket.resets_at.as_deref());
     }
 
     if let Some(bucket) = &response.seven_day {
-        data.weekly.percentage = bucket.utilization;
+        data.weekly.used_percent = valid_used_percent(bucket.utilization);
         data.weekly.resets_at = parse_iso8601(bucket.resets_at.as_deref());
     }
 
@@ -830,15 +739,17 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
 fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
     let mut data = UsageData::default();
 
-    data.session.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization") * 100.0;
+    data.session.used_percent =
+        get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization")
+            .and_then(|v| valid_used_percent(v * 100.0));
     data.session.resets_at = unix_to_system_time(get_header_i64(
         response,
         "anthropic-ratelimit-unified-5h-reset",
     ));
 
-    data.weekly.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization") * 100.0;
+    data.weekly.used_percent =
+        get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization")
+            .and_then(|v| valid_used_percent(v * 100.0));
     data.weekly.resets_at = unix_to_system_time(get_header_i64(
         response,
         "anthropic-ratelimit-unified-7d-reset",
@@ -846,13 +757,13 @@ fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
 
     let overall_reset = get_header_i64(response, "anthropic-ratelimit-unified-reset");
 
-    if data.session.percentage == 0.0 && data.weekly.percentage == 0.0 {
+    if data.session.used_percent.is_none() && data.weekly.used_percent.is_none() {
         let status = response.header("anthropic-ratelimit-unified-status");
         if status == Some("rejected") {
             let claim = response.header("anthropic-ratelimit-unified-representative-claim");
             match claim {
-                Some("five_hour") => data.session.percentage = 100.0,
-                Some("seven_day") => data.weekly.percentage = 100.0,
+                Some("five_hour") => data.session.used_percent = Some(100.0),
+                Some("seven_day") => data.weekly.used_percent = Some(100.0),
                 _ => {}
             }
         }
@@ -866,9 +777,22 @@ fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
 }
 
 fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData, PollError> {
-    let agent = build_agent()?;
+    fetch_codex_usage_at(CODEX_USAGE_URL, token, account_id)
+}
+
+fn fetch_codex_usage_at(
+    url: &str,
+    token: &str,
+    account_id: Option<&str>,
+) -> Result<UsageData, PollError> {
+    let tls = native_tls::TlsConnector::new().map_err(|_| PollError::RequestFailed)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .redirects(0)
+        .tls_connector(std::sync::Arc::new(tls))
+        .build();
     let mut request = agent
-        .get(CODEX_USAGE_URL)
+        .get(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("User-Agent", "codex-cli");
 
@@ -885,79 +809,83 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
         }
     };
 
-    let response: CodexUsageResponse = match resp.into_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error("unable to parse Codex usage response", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(1_048_577)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PollError::RequestFailed)?;
+    if bytes.len() > 1_048_576 {
+        return Err(PollError::RequestFailed);
+    }
+    parse_codex_usage(&bytes)
+}
 
+fn parse_codex_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
+    let response = serde_json::from_slice(bytes).map_err(|_| PollError::RequestFailed)?;
     codex_usage_from_response(response).ok_or(PollError::RequestFailed)
 }
 
 fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
     let details = *response.rate_limit.flatten()?;
     let mut data = UsageData::default();
-    let mut has_session = false;
-    let mut has_weekly = false;
-
-    let primary = details.primary_window.flatten();
-    let secondary = details.secondary_window.flatten();
-
-    for window in [primary.as_deref(), secondary.as_deref()]
-        .into_iter()
-        .flatten()
+    for window in [
+        details.primary_window.flatten(),
+        details.secondary_window.flatten(),
+    ]
+    .into_iter()
     {
-        match codex_window_kind(window) {
-            Some(UsageWindowKind::Session) if !has_session => {
-                data.session = codex_section_from_window(window);
-                has_session = true;
-            }
-            Some(UsageWindowKind::Weekly) if !has_weekly => {
-                data.weekly = codex_section_from_window(window);
-                has_weekly = true;
-            }
-            _ => {}
+        let Some(window) = window else { continue };
+        if !window.used_percent.is_finite() || !(0.0..=100.0).contains(&window.used_percent) {
+            return None;
         }
+        let resets_at = match window.reset_at {
+            Some(seconds) => Some(unix_to_system_time(Some(seconds))?),
+            None => None,
+        };
+        // Only exact known durations may be labelled 5h / weekly. Position alone
+        // cannot distinguish a weekly-only response from a five-hour window.
+        let section = match window.limit_window_seconds {
+            Some(18_000) => &mut data.session,
+            Some(604_800) => &mut data.weekly,
+            None => continue,
+            Some(0) => return None,
+            Some(_) => continue, // unsupported duration; never relabel it as 5h
+        };
+        if section.used_percent.is_some() {
+            return None;
+        } // ambiguous duplicate
+        *section = UsageSection {
+            used_percent: Some(window.used_percent),
+            resets_at,
+        };
     }
-
-    // Older responses did not include a window duration. Preserve their
-    // positional meaning while avoiding overwriting a duration-classified
-    // window from the newer response shape.
-    if let Some(window) = primary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_session)
-    {
-        data.session = codex_section_from_window(window);
-    }
-    if let Some(window) = secondary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_weekly)
-    {
-        data.weekly = codex_section_from_window(window);
-    }
-
     Some(data)
 }
 
-fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
-    window.limit_window_seconds.map(|seconds| {
-        if seconds <= CODEX_SESSION_WINDOW_MAX_SECONDS {
-            UsageWindowKind::Session
-        } else {
-            UsageWindowKind::Weekly
-        }
-    })
+pub(crate) fn fetch_codex_credentials(creds: &CodexTokenData) -> Result<UsageData, PollError> {
+    fetch_codex_usage(&creds.access_token, creds.account_id.as_deref())
 }
 
-fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
-    UsageSection {
-        percentage: window.used_percent,
-        resets_at: unix_to_system_time(Some(window.reset_at)),
+impl CodexTokenData {
+    #[cfg(test)]
+    pub(crate) fn fixture(token: &str, account: Option<&str>) -> Self {
+        Self {
+            access_token: token.into(),
+            account_id: account.map(str::to_string),
+        }
+    }
+    pub(crate) fn identity(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Include the token as well as account/workspace ID: rotating credentials
+        // conservatively invalidate cache even if account_id is missing or shared.
+        let mut digest = Sha256::new();
+        digest.update(self.account_id.as_deref().unwrap_or_default().as_bytes());
+        digest.update([0]);
+        digest.update(self.access_token.as_bytes());
+        format!("{:x}", digest.finalize())
     }
 }
-
 fn antigravity_credential_watch_signature() -> String {
     let Some(content) = read_windows_generic_credential(ANTIGRAVITY_CREDENTIAL_TARGET) else {
         return format!("{ANTIGRAVITY_CREDENTIAL_TARGET}|missing");
@@ -1133,7 +1061,7 @@ fn fetch_antigravity_quota_summary(
 fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
     let remaining = quota.remaining_fraction?.clamp(0.0, 1.0);
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        used_percent: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(quota.reset_time.as_deref()),
     })
 }
@@ -1143,7 +1071,7 @@ fn antigravity_section_from_summary_bucket(
 ) -> Option<UsageSection> {
     let remaining = bucket.remaining_fraction?.clamp(0.0, 1.0);
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        used_percent: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(bucket.reset_time.as_deref()),
     })
 }
@@ -1220,8 +1148,8 @@ where
     I: IntoIterator<Item = UsageSection>,
 {
     sections.into_iter().max_by(|a, b| {
-        a.percentage
-            .partial_cmp(&b.percentage)
+        a.used_percent
+            .partial_cmp(&b.used_percent)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.resets_at.cmp(&b.resets_at))
     })
@@ -1235,11 +1163,12 @@ fn is_antigravity_display_model(model: &str) -> bool {
         || model.starts_with("imagen")
 }
 
-fn get_header_f64(response: &ureq::Response, name: &str) -> f64 {
-    response
-        .header(name)
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0)
+fn valid_used_percent(value: f64) -> Option<f64> {
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
+}
+
+fn get_header_f64(response: &ureq::Response, name: &str) -> Option<f64> {
+    response.header(name).and_then(|s| s.parse::<f64>().ok())
 }
 
 fn get_header_i64(response: &ureq::Response, name: &str) -> Option<i64> {
@@ -1251,7 +1180,7 @@ fn unix_to_system_time(unix_secs: Option<i64>) -> Option<SystemTime> {
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
 }
 
 struct Credentials {
@@ -1320,21 +1249,11 @@ fn codex_auth_path() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".codex").join("auth.json"))
 }
 
-fn read_codex_credentials() -> Option<CodexTokenData> {
+pub(crate) fn read_codex_credentials() -> Option<CodexTokenData> {
     let auth_path = codex_auth_path()?;
-    let content = match std::fs::read_to_string(&auth_path) {
-        Ok(content) => content,
-        Err(error) => {
-            diagnose::log_error(
-                &format!(
-                    "unable to read Codex credentials at {}",
-                    auth_path.display()
-                ),
-                error,
-            );
-            return None;
-        }
-    };
+    // The account watcher runs frequently. Missing/partially rewritten auth is
+    // signed-out, not an invitation to log private paths or repeatedly spawn CLI.
+    let content = std::fs::read_to_string(&auth_path).ok()?;
 
     let auth: CodexAuthFile = serde_json::from_str(&content).ok()?;
     auth.tokens.filter(|tokens| !tokens.access_token.is_empty())
@@ -1610,17 +1529,44 @@ fn is_leap(y: u64) -> bool {
 }
 
 /// Format a usage section for the compact taskbar display.
+pub fn format_codex_line(
+    section: &UsageSection,
+    strings: Strings,
+    chinese: bool,
+    window: UsageWindowKind,
+) -> String {
+    if chinese || section.used_percent.is_none() {
+        return format_line(section, strings, chinese, window);
+    }
+    let pct = format!("{:.0}% left", section.remaining_percent().unwrap());
+    let cd = format_countdown(section.resets_at, strings);
+    if cd.is_empty() {
+        pct
+    } else {
+        format!("{pct} · {cd}")
+    }
+}
+
+/// Legacy non-Codex providers retain their existing language-specific semantics.
 pub fn format_line(
     section: &UsageSection,
     strings: Strings,
     show_remaining_in_chinese: bool,
     window: UsageWindowKind,
 ) -> String {
+    if section.used_percent.is_none() {
+        return if show_remaining_in_chinese {
+            "未提供"
+        } else {
+            "N/A"
+        }
+        .to_string();
+    }
     if show_remaining_in_chinese {
         return format_simplified_chinese_line(section, window);
     }
 
-    let pct = format!("{:.0}%", section.percentage);
+    let pct = format!("{:.0}%", section.used_percent.unwrap());
     let cd = format_countdown(section.resets_at, strings);
     if cd.is_empty() {
         pct
@@ -1630,7 +1576,7 @@ pub fn format_line(
 }
 
 fn format_simplified_chinese_line(section: &UsageSection, window: UsageWindowKind) -> String {
-    let remaining = remaining_percentage(section.percentage);
+    let remaining = section.remaining_percent().unwrap();
     let reset = section
         .resets_at
         .and_then(native_interop::system_time_to_local);
@@ -1738,6 +1684,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_sanitized_response_matrix() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/codex-usage.json")).unwrap();
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let result = parse_codex_usage(&serde_json::to_vec(&case["body"]).unwrap());
+            if case["error"] == true {
+                assert_eq!(result.unwrap_err(), PollError::RequestFailed, "{name}");
+                continue;
+            }
+            let usage = result.unwrap_or_else(|_| panic!("{name}"));
+            assert_eq!(
+                usage.session.used_percent,
+                case["session"].as_f64(),
+                "{name}"
+            );
+            assert_eq!(usage.weekly.used_percent, case["weekly"].as_f64(), "{name}");
+            for section in [&usage.session, &usage.weekly] {
+                assert_eq!(
+                    section.remaining_percent(),
+                    section.used_percent.map(|p| 100.0 - p),
+                    "{name}"
+                );
+            }
+        }
+        for invalid in [
+            "<html>login</html>",
+            "{",
+            r#"{"rate_limit":{"primary_window":{"used_percent":1e999}}}"#,
+        ] {
+            assert_eq!(
+                parse_codex_usage(invalid.as_bytes()).unwrap_err(),
+                PollError::RequestFailed
+            );
+        }
+    }
+
+    #[test]
+    fn codex_http_errors_do_not_retry_or_execute_auth_refresh() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        for (code, expected) in [
+            (401, PollError::AuthRequired),
+            (403, PollError::AuthRequired),
+            (429, PollError::RateLimited),
+            (503, PollError::ServerError),
+            (302, PollError::RequestFailed),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/usage", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = [0; 4096];
+                let n = stream.read(&mut bytes).unwrap();
+                let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+                assert!(request.starts_with("get /usage"));
+                assert!(request.contains("chatgpt-account-id: fixture-account"));
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} Fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                fetch_codex_usage_at(&url, "fixture-token-not-a-secret", Some("fixture-account"))
+                    .unwrap_err(),
+                expected
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn credential_generation_covers_account_token_rotation_and_missing_id() {
+        let a = CodexTokenData::fixture("synthetic-a", Some("workspace-a"));
+        let b = CodexTokenData::fixture("synthetic-a", Some("workspace-b"));
+        let rotated = CodexTokenData::fixture("synthetic-b", Some("workspace-a"));
+        assert_ne!(a.identity(), b.identity());
+        assert_ne!(a.identity(), rotated.identity());
+        assert_ne!(
+            CodexTokenData::fixture("a", None).identity(),
+            CodexTokenData::fixture("b", None).identity()
+        );
+        assert_eq!(a.identity().len(), 64);
+    }
+
+    #[test]
+    fn missing_window_never_formats_as_a_percentage_in_any_display_mode() {
+        for remaining in [false, true] {
+            let text = format_line(
+                &UsageSection::default(),
+                crate::localization::LanguageId::SimplifiedChinese.strings(),
+                remaining,
+                UsageWindowKind::Session,
+            );
+            assert!(!text.contains('%'));
+        }
+    }
+
+    /// Explicit read-only diagnostic. Excluded from ordinary tests; no credential
+    /// values, account identifiers or response bodies are printed.
+    #[test]
+    #[ignore = "requires current local ChatGPT credentials and network"]
+    fn live_codex_read_only() {
+        let creds = read_codex_credentials().expect("no supported local ChatGPT credentials");
+        let result = fetch_codex_credentials(&creds);
+        assert_eq!(
+            Some(creds.identity()),
+            read_codex_credentials().map(|c| c.identity()),
+            "credentials changed during request"
+        );
+        let usage = result.expect("read-only usage request failed");
+        println!("source={} session_used={:?} weekly_used={:?} session_reset_present={} weekly_reset_present={}",
+            crate::models::CODEX_USAGE_SOURCE, usage.session.used_percent, usage.weekly.used_percent,
+            usage.session.resets_at.is_some(), usage.weekly.resets_at.is_some());
+    }
+
+    #[test]
     fn claude_credentials_path_honors_custom_config_directory() {
         assert_eq!(
             windows_credentials_path_from(
@@ -1755,7 +1822,7 @@ mod tests {
     fn usage_with_session_percent(percentage: f64) -> UsageData {
         UsageData {
             session: UsageSection {
-                percentage,
+                used_percent: Some(percentage),
                 resets_at: None,
             },
             weekly: UsageSection::default(),
@@ -1787,14 +1854,14 @@ mod tests {
 
         let usage = codex_usage_from_response(response).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 0.0);
+        assert_eq!(usage.session.used_percent, None);
         assert!(usage.session.resets_at.is_none());
-        assert_eq!(usage.weekly.percentage, 21.0);
+        assert_eq!(usage.weekly.used_percent, Some(21.0));
         assert!(usage.weekly.resets_at.is_some());
     }
 
     #[test]
-    fn codex_legacy_windows_keep_positional_mapping_without_durations() {
+    fn codex_missing_durations_are_not_guessed_from_position() {
         let response: CodexUsageResponse = serde_json::from_str(
             r#"{
                 "rate_limit": {
@@ -1813,8 +1880,8 @@ mod tests {
 
         let usage = codex_usage_from_response(response).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 18.0);
-        assert_eq!(usage.weekly.percentage, 33.0);
+        assert_eq!(usage.session.used_percent, None);
+        assert_eq!(usage.weekly.used_percent, None);
     }
 
     #[test]
@@ -1837,7 +1904,7 @@ mod tests {
         assert_eq!(strings.session_window, "5h");
         assert_eq!(strings.weekly_window, "7d");
         let section = UsageSection {
-            percentage: 30.0,
+            used_percent: Some(30.0),
             resets_at: None,
         };
         assert_eq!(
@@ -1877,7 +1944,7 @@ mod tests {
         .expect("codex data should keep the poll successful");
 
         assert!(data.claude_code.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+        assert_eq!(data.codex.unwrap().session.used_percent, Some(42.0));
     }
 
     #[test]
@@ -1892,7 +1959,7 @@ mod tests {
         )
         .expect("claude data should keep the poll successful");
 
-        assert_eq!(data.claude_code.unwrap().session.percentage, 64.0);
+        assert_eq!(data.claude_code.unwrap().session.used_percent, Some(64.0));
         assert!(data.codex.is_none());
     }
 
@@ -1924,7 +1991,7 @@ mod tests {
         .expect("codex data should keep the poll successful");
 
         assert!(data.antigravity.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+        assert_eq!(data.codex.unwrap().session.used_percent, Some(42.0));
     }
 
     #[test]
@@ -1977,8 +2044,8 @@ mod tests {
         let usage =
             antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
+        assert!((usage.weekly.used_percent.unwrap() - 0.695705).abs() < 0.000001);
+        assert!((usage.session.used_percent.unwrap() - 4.17425).abs() < 0.000001);
         assert!(usage.weekly.resets_at.is_some());
         assert!(usage.session.resets_at.is_some());
     }

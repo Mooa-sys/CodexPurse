@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
-use crate::models::AppUsageData;
+use crate::models::{AppUsageData, CodexSnapshot, QuotaStatus};
 use crate::native_interop::{
     self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY,
     WM_APP_USAGE_UPDATED,
@@ -56,17 +56,17 @@ struct AppState {
     language: LanguageId,
     install_channel: InstallChannel,
 
-    session_percent: f64,
+    session_percent: Option<f64>,
     session_text: String,
-    weekly_percent: f64,
+    weekly_percent: Option<f64>,
     weekly_text: String,
-    codex_session_percent: f64,
+    codex_session_percent: Option<f64>,
     codex_session_text: String,
-    codex_weekly_percent: f64,
+    codex_weekly_percent: Option<f64>,
     codex_weekly_text: String,
-    antigravity_session_percent: f64,
+    antigravity_session_percent: Option<f64>,
     antigravity_session_text: String,
-    antigravity_weekly_percent: f64,
+    antigravity_weekly_percent: Option<f64>,
     antigravity_weekly_text: String,
     claude_code_available: bool,
     show_claude_code: bool,
@@ -78,6 +78,9 @@ struct AppState {
     notified_quota_windows: BTreeSet<String>,
 
     data: Option<AppUsageData>,
+    codex_snapshot: CodexSnapshot,
+    exiting: bool,
+    codex_control: Option<std::sync::Arc<crate::codex_quota::Control>>,
 
     poll_interval_ms: u32,
     retry_count: u32,
@@ -566,21 +569,6 @@ fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<Qu
             );
         }
     }
-    if state.show_codex {
-        if let Some(usage) = data.codex.as_ref() {
-            append_provider_alerts(
-                &mut alerts,
-                &mut state.notified_quota_windows,
-                threshold,
-                state.language,
-                tray_icon::TrayIconKind::Codex,
-                "codex",
-                strings.codex_model,
-                usage,
-                strings,
-            );
-        }
-    }
     if state.show_antigravity {
         if let Some(usage) = data.antigravity.as_ref() {
             append_provider_alerts(
@@ -650,6 +638,15 @@ fn append_quota_alert(
     window_label: &str,
     section: &crate::models::UsageSection,
 ) {
+    let Some(used) = section.used_percent else {
+        return;
+    };
+    if section
+        .resets_at
+        .is_some_and(|time| time <= SystemTime::now())
+    {
+        return;
+    }
     let prefix = format!("{provider_key}:{window_key}:");
     let reset_key = section
         .resets_at
@@ -659,7 +656,7 @@ fn append_quota_alert(
     let key = format!("{prefix}{reset_key}");
     notified.retain(|existing| !existing.starts_with(&prefix) || existing == &key);
 
-    let remaining = poller::remaining_percentage(section.percentage).round() as u8;
+    let remaining = poller::remaining_percentage(used).round() as u8;
     if remaining > threshold || !notified.insert(key) {
         return;
     }
@@ -692,7 +689,7 @@ fn append_quota_alert(
 fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
-        Some(s) if s.last_poll_ok => {
+        Some(s) if s.last_poll_ok || s.show_codex => {
             let mut services = Vec::new();
             let strings = s.language.strings();
             if s.show_claude_code {
@@ -912,7 +909,142 @@ fn schedule_auto_update_check(hwnd: HWND) {
     }
 }
 
+fn codex_row(
+    snapshot: &CodexSnapshot,
+    weekly: bool,
+    language: LanguageId,
+) -> (String, Option<f64>) {
+    let zh = language == LanguageId::SimplifiedChinese;
+    if let Some(usage) = snapshot.fresh_usage() {
+        let section = if weekly {
+            &usage.weekly
+        } else {
+            &usage.session
+        };
+        return (
+            poller::format_codex_line(
+                section,
+                language.strings(),
+                zh,
+                if weekly {
+                    poller::UsageWindowKind::Weekly
+                } else {
+                    poller::UsageWindowKind::Session
+                },
+            ),
+            section.used_percent,
+        );
+    }
+    let text = match snapshot.status {
+        QuotaStatus::Loading => {
+            if zh {
+                "获取中"
+            } else {
+                "Loading"
+            }
+        }
+        QuotaStatus::SignedOut => {
+            if zh {
+                "未登录"
+            } else {
+                "Sign in"
+            }
+        }
+        QuotaStatus::Stale => {
+            if zh {
+                "已过期"
+            } else {
+                "Stale"
+            }
+        }
+        QuotaStatus::Failed => snapshot
+            .error
+            .map(|e| poll_error_display_label(e, language))
+            .unwrap_or("ERR"),
+        _ => {
+            if zh {
+                "未提供"
+            } else {
+                "N/A"
+            }
+        }
+    };
+    // Legacy compact view has no details panel: retain last values in the model,
+    // but never draw stale values as a current coloured percentage.
+    (text.to_string(), None)
+}
+
+fn refresh_codex_texts(state: &mut AppState) {
+    (state.codex_session_text, state.codex_session_percent) =
+        codex_row(&state.codex_snapshot, false, state.language);
+    (state.codex_weekly_text, state.codex_weekly_percent) =
+        codex_row(&state.codex_snapshot, true, state.language);
+}
+
+fn start_codex_worker(hwnd: SendHwnd) {
+    let control = crate::codex_quota::spawn(
+        || {
+            lock_state().as_ref().map(|s| {
+                (
+                    s.show_codex,
+                    Duration::from_millis(s.poll_interval_ms as u64),
+                )
+            })
+        },
+        move |snapshot| {
+            diagnose::log(format!(
+                "codex quota source={} status={:?} error={:?} last_success={:?}",
+                snapshot.source, snapshot.status, snapshot.error, snapshot.last_success
+            ));
+            let mut state = lock_state();
+            let Some(s) = state.as_mut() else { return };
+            if s.exiting {
+                return;
+            }
+            if s.codex_snapshot.identity != snapshot.identity {
+                s.notified_quota_windows
+                    .retain(|key| !key.starts_with("codex:"));
+            }
+            let mut alerts = Vec::new();
+            if s.show_codex && s.alert_threshold_percent > 0 {
+                if let Some(usage) = snapshot.fresh_usage() {
+                    append_provider_alerts(
+                        &mut alerts,
+                        &mut s.notified_quota_windows,
+                        s.alert_threshold_percent,
+                        s.language,
+                        tray_icon::TrayIconKind::Codex,
+                        "codex",
+                        s.language.strings().codex_model,
+                        usage,
+                        s.language.strings(),
+                    );
+                }
+            }
+            let data = s.data.get_or_insert_with(AppUsageData::default);
+            data.codex = snapshot.fresh_usage().cloned();
+            s.codex_snapshot = snapshot;
+            refresh_codex_texts(s);
+            // Serialise shutdown with publication; no network or I/O under lock.
+            unsafe {
+                let _ = PostMessageW(hwnd.to_hwnd(), WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
+            }
+            drop(state);
+            for alert in &alerts {
+                tray_icon::notify_balloon(hwnd.to_hwnd(), alert.kind, &alert.title, &alert.message);
+            }
+            if !alerts.is_empty() {
+                save_state_settings();
+            }
+        },
+    );
+    if let Some(s) = lock_state().as_mut() {
+        s.codex_control = Some(control);
+    }
+}
+
 fn refresh_usage_texts(state: &mut AppState) {
+    refresh_codex_texts(state);
     if !state.last_poll_ok {
         return;
     }
@@ -941,24 +1073,6 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.weekly_text = "!".to_string();
     }
 
-    if let Some(codex) = data.codex.as_ref() {
-        state.codex_session_text = poller::format_line(
-            &codex.session,
-            strings,
-            show_remaining,
-            poller::UsageWindowKind::Session,
-        );
-        state.codex_weekly_text = poller::format_line(
-            &codex.weekly,
-            strings,
-            show_remaining,
-            poller::UsageWindowKind::Weekly,
-        );
-    } else if state.show_codex {
-        state.codex_session_text = "!".to_string();
-        state.codex_weekly_text = "!".to_string();
-    }
-
     if let Some(antigravity) = data.antigravity.as_ref() {
         state.antigravity_session_text = poller::format_line(
             &antigravity.session,
@@ -966,17 +1080,16 @@ fn refresh_usage_texts(state: &mut AppState) {
             show_remaining,
             poller::UsageWindowKind::Session,
         );
-        state.antigravity_weekly_text =
-            if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
-                "--".to_string()
-            } else {
-                poller::format_line(
-                    &antigravity.weekly,
-                    strings,
-                    show_remaining,
-                    poller::UsageWindowKind::Weekly,
-                )
-            };
+        state.antigravity_weekly_text = if antigravity.weekly.used_percent.is_none() {
+            "--".to_string()
+        } else {
+            poller::format_line(
+                &antigravity.weekly,
+                strings,
+                show_remaining,
+                poller::UsageWindowKind::Weekly,
+            )
+        };
     } else if state.show_antigravity {
         state.antigravity_session_text = "!".to_string();
         state.antigravity_weekly_text = "!".to_string();
@@ -1465,14 +1578,15 @@ fn usage_layout_widths(language: LanguageId) -> (i32, i32) {
     }
 }
 
-fn usage_percent_for_display(language: LanguageId, used_percentage: f64) -> f64 {
-    if language == LanguageId::SimplifiedChinese {
-        poller::remaining_percentage(used_percentage)
-    } else {
-        used_percentage.clamp(0.0, 100.0)
-    }
+fn usage_percent_for_display(language: LanguageId, used_percentage: Option<f64>) -> Option<f64> {
+    used_percentage.map(|used| {
+        if language == LanguageId::SimplifiedChinese {
+            poller::remaining_percentage(used)
+        } else {
+            used.clamp(0.0, 100.0)
+        }
+    })
 }
-
 fn total_widget_width_for(active_models: i32, language: LanguageId) -> i32 {
     let bar_segments = row_bar_segment_count(active_models);
     let (label_width, text_width) = usage_layout_widths(language);
@@ -1689,17 +1803,17 @@ pub fn run() {
                 language_override,
                 language,
                 install_channel,
-                session_percent: 0.0,
+                session_percent: None,
                 session_text: "--".to_string(),
-                weekly_percent: 0.0,
+                weekly_percent: None,
                 weekly_text: "--".to_string(),
-                codex_session_percent: 0.0,
+                codex_session_percent: None,
                 codex_session_text: "--".to_string(),
-                codex_weekly_percent: 0.0,
+                codex_weekly_percent: None,
                 codex_weekly_text: "--".to_string(),
-                antigravity_session_percent: 0.0,
+                antigravity_session_percent: None,
                 antigravity_session_text: "--".to_string(),
-                antigravity_weekly_percent: 0.0,
+                antigravity_weekly_percent: None,
                 antigravity_weekly_text: "--".to_string(),
                 claude_code_available,
                 show_claude_code: settings.show_claude_code,
@@ -1710,6 +1824,9 @@ pub fn run() {
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
                 data: None,
+                codex_snapshot: CodexSnapshot::default(),
+                exiting: false,
+                codex_control: None,
                 poll_interval_ms: settings.poll_interval_ms,
                 retry_count: 0,
                 force_notify_auth_error: false,
@@ -1777,6 +1894,8 @@ pub fn run() {
         // the taskbar, our embedded child window stops receiving all messages
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
+
+        start_codex_worker(SendHwnd::from_hwnd(hwnd));
 
         // Initial poll
         let send_hwnd = SendHwnd::from_hwnd(hwnd);
@@ -2023,17 +2142,17 @@ fn paint_content(
     track: &Color,
     language: LanguageId,
     strings: Strings,
-    session_pct: f64,
+    session_pct: Option<f64>,
     session_text: &str,
-    weekly_pct: f64,
+    weekly_pct: Option<f64>,
     weekly_text: &str,
-    codex_session_pct: f64,
+    codex_session_pct: Option<f64>,
     codex_session_text: &str,
-    codex_weekly_pct: f64,
+    codex_weekly_pct: Option<f64>,
     codex_weekly_text: &str,
-    antigravity_session_pct: f64,
+    antigravity_session_pct: Option<f64>,
     antigravity_session_text: &str,
-    antigravity_weekly_pct: f64,
+    antigravity_weekly_pct: Option<f64>,
     antigravity_weekly_text: &str,
     show_claude_code: bool,
     show_codex: bool,
@@ -2046,8 +2165,8 @@ fn paint_content(
     unsafe {
         let session_pct = usage_percent_for_display(language, session_pct);
         let weekly_pct = usage_percent_for_display(language, weekly_pct);
-        let codex_session_pct = usage_percent_for_display(language, codex_session_pct);
-        let codex_weekly_pct = usage_percent_for_display(language, codex_weekly_pct);
+        let codex_session_pct = codex_session_pct.map(poller::remaining_percentage);
+        let codex_weekly_pct = codex_weekly_pct.map(poller::remaining_percentage);
         let antigravity_session_pct = usage_percent_for_display(language, antigravity_session_pct);
         let antigravity_weekly_pct = usage_percent_for_display(language, antigravity_weekly_pct);
         let (label_width, text_width) = usage_layout_widths(language);
@@ -2237,32 +2356,29 @@ fn do_poll(send_hwnd: SendHwnd) {
             .unwrap_or((true, false, false))
     };
 
-    match poller::poll(show_claude_code, show_codex, show_antigravity) {
-        Ok(data) => {
+    if !show_claude_code && !show_antigravity {
+        return;
+    }
+    match poller::poll(show_claude_code, false, show_antigravity) {
+        Ok(mut data) => {
             let mut state = lock_state();
             let mut quota_alerts = Vec::new();
             if let Some(s) = state.as_mut() {
                 if let Some(claude_code) = data.claude_code.as_ref() {
-                    s.session_percent = claude_code.session.percentage;
-                    s.weekly_percent = claude_code.weekly.percentage;
+                    s.session_percent = claude_code.session.used_percent;
+                    s.weekly_percent = claude_code.weekly.used_percent;
                 } else if s.show_claude_code {
-                    s.session_percent = 0.0;
-                    s.weekly_percent = 0.0;
-                }
-                if let Some(codex) = data.codex.as_ref() {
-                    s.codex_session_percent = codex.session.percentage;
-                    s.codex_weekly_percent = codex.weekly.percentage;
-                } else if s.show_codex {
-                    s.codex_session_percent = 0.0;
-                    s.codex_weekly_percent = 0.0;
+                    s.session_percent = None;
+                    s.weekly_percent = None;
                 }
                 if let Some(antigravity) = data.antigravity.as_ref() {
-                    s.antigravity_session_percent = antigravity.session.percentage;
-                    s.antigravity_weekly_percent = antigravity.weekly.percentage;
+                    s.antigravity_session_percent = antigravity.session.used_percent;
+                    s.antigravity_weekly_percent = antigravity.weekly.used_percent;
                 } else if s.show_antigravity {
-                    s.antigravity_session_percent = 0.0;
-                    s.antigravity_weekly_percent = 0.0;
+                    s.antigravity_session_percent = None;
+                    s.antigravity_weekly_percent = None;
                 }
+                data.codex = s.codex_snapshot.fresh_usage().cloned();
                 // Stop fast-poll if reset data is now fresh
                 if !poller::app_is_past_reset(&data) {
                     unsafe {
@@ -2387,6 +2503,9 @@ fn do_poll(send_hwnd: SendHwnd) {
                             }
                         }
                     }
+                }
+                if let Some(s) = state.as_mut() {
+                    refresh_codex_texts(s);
                 }
                 should_notify
             };
@@ -2524,6 +2643,7 @@ fn update_display() {
         None => return,
     };
 
+    refresh_codex_texts(s);
     // Don't overwrite error text with stale cached data
     if !s.last_poll_ok {
         return;
@@ -3008,6 +3128,10 @@ unsafe extern "system" fn wnd_proc(
                             s.codex_session_text = "...".to_string();
                             s.codex_weekly_text = "...".to_string();
                             s.force_notify_auth_error = true;
+                            if let Some(control) = &s.codex_control {
+                                control.refresh();
+                            }
+                            refresh_codex_texts(s);
                         }
                     }
                     render_layered();
@@ -3172,6 +3296,10 @@ unsafe extern "system" fn wnd_proc(
                             s.codex_weekly_text = "...".to_string();
                             s.antigravity_session_text = "...".to_string();
                             s.antigravity_weekly_text = "...".to_string();
+                            if let Some(control) = &s.codex_control {
+                                control.refresh();
+                            }
+                            refresh_codex_texts(s);
                         }
                     }
                     save_state_settings();
@@ -3239,6 +3367,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(s) = lock_state().as_mut() {
+                s.exiting = true;
+                if let Some(control) = s.codex_control.take() {
+                    control.stop();
+                }
+            }
             let hook = {
                 let state = lock_state();
                 state.as_ref().and_then(|s| s.win_event_hook)
@@ -3780,11 +3914,11 @@ fn draw_row(
     is_dark: bool,
     text_color: &Color,
     label: &str,
-    claude_percent: f64,
+    claude_percent: Option<f64>,
     claude_text: &str,
-    codex_percent: f64,
+    codex_percent: Option<f64>,
     codex_text: &str,
-    antigravity_percent: f64,
+    antigravity_percent: Option<f64>,
     antigravity_text: &str,
     show_claude_code: bool,
     show_codex: bool,
@@ -3891,7 +4025,7 @@ fn draw_usage_bar(
     bar_x: i32,
     y: i32,
     segment_count: i32,
-    percent: f64,
+    percent: Option<f64>,
     text: &str,
     accent: &Color,
     track: &Color,
@@ -3905,7 +4039,7 @@ fn draw_usage_bar(
     let corner_r = seg_h / 2;
 
     unsafe {
-        let percent_clamped = percent.clamp(0.0, 100.0);
+        let percent_clamped = percent.unwrap_or(0.0).clamp(0.0, 100.0);
         let bar_rect = RECT {
             left: bar_x,
             top: y,
@@ -3976,6 +4110,66 @@ fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_consumer_never_fills_missing_stale_or_signed_out_rows() {
+        let mut snapshot = CodexSnapshot::default();
+        snapshot.observe_identity(Some("fixture-account".into()));
+        let usage = crate::models::UsageData {
+            session: crate::models::UsageSection::default(),
+            weekly: crate::models::UsageSection {
+                used_percent: Some(0.),
+                resets_at: None,
+            },
+        };
+        snapshot.apply(snapshot.generation, Ok(usage), SystemTime::now());
+        for language in [LanguageId::SimplifiedChinese, LanguageId::English] {
+            let (missing, fill) = codex_row(&snapshot, false, language);
+            assert!(!missing.contains('%'));
+            assert_eq!(fill, None);
+            let (weekly, used) = codex_row(&snapshot, true, language);
+            assert!(weekly.contains("100%"));
+            assert_eq!(used.map(poller::remaining_percentage), Some(100.));
+        }
+        snapshot.apply(
+            snapshot.generation,
+            Err(poller::PollError::NetworkUnavailable),
+            SystemTime::now(),
+        );
+        assert_eq!(
+            codex_row(&snapshot, true, LanguageId::SimplifiedChinese),
+            ("已过期".into(), None)
+        );
+        snapshot.apply(
+            snapshot.generation,
+            Err(poller::PollError::AuthRequired),
+            SystemTime::now(),
+        );
+        assert_eq!(
+            codex_row(&snapshot, true, LanguageId::SimplifiedChinese),
+            ("未登录".into(), None)
+        );
+    }
+
+    #[test]
+    fn absent_quota_does_not_emit_alert_or_claim_a_reset_window() {
+        let mut alerts = Vec::new();
+        let mut notified = BTreeSet::new();
+        append_quota_alert(
+            &mut alerts,
+            &mut notified,
+            20,
+            LanguageId::SimplifiedChinese,
+            tray_icon::TrayIconKind::Codex,
+            "codex",
+            "Codex",
+            "session",
+            "5h",
+            &crate::models::UsageSection::default(),
+        );
+        assert!(alerts.is_empty());
+        assert!(notified.is_empty());
+    }
 
     #[test]
     fn service_tooltip_combines_visible_quota_rows() {
@@ -4159,7 +4353,7 @@ mod tests {
         let mut notified = BTreeSet::new();
         let first_reset = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let first = crate::models::UsageSection {
-            percentage: 85.0,
+            used_percent: Some(85.0),
             resets_at: Some(first_reset),
         };
 
@@ -4191,7 +4385,7 @@ mod tests {
         assert!(alerts[0].message.contains("仅剩 15%"));
 
         let next = crate::models::UsageSection {
-            percentage: 90.0,
+            used_percent: Some(90.0),
             resets_at: Some(first_reset + Duration::from_secs(18_000)),
         };
         append_quota_alert(

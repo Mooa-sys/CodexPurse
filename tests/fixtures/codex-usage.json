@@ -1,0 +1,22 @@
+[
+  {"name":"weekly_only_primary","body":{"rate_limit":{"primary_window":{"used_percent":21,"limit_window_seconds":604800,"reset_at":2000000000},"secondary_window":null}},"session":null,"weekly":21},
+  {"name":"weekly_only_secondary","body":{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800}}},"session":null,"weekly":100},
+  {"name":"both_boundaries","body":{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000},"secondary_window":{"used_percent":100,"limit_window_seconds":604800}}},"session":0,"weekly":100},
+  {"name":"swapped_durations","body":{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800},"secondary_window":{"used_percent":100,"limit_window_seconds":18000}}},"session":100,"weekly":0},
+  {"name":"missing_windows","body":{"rate_limit":{}},"session":null,"weekly":null},
+  {"name":"null_windows","body":{"rate_limit":{"primary_window":null,"secondary_window":null}},"session":null,"weekly":null},
+  {"name":"unsupported_duration","body":{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":900}}},"session":null,"weekly":null},
+  {"name":"legacy_no_duration","body":{"rate_limit":{"primary_window":{"used_percent":18},"secondary_window":{"used_percent":33}}},"session":null,"weekly":null},
+  {"name":"unknown_fields","body":{"future":true,"rate_limit":{"future":[],"primary_window":{"used_percent":5,"limit_window_seconds":18000,"future":42}}},"session":5,"weekly":null},
+  {"name":"missing_rate_limit","body":{},"error":true},
+  {"name":"null_rate_limit","body":{"rate_limit":null},"error":true},
+  {"name":"missing_percent","body":{"rate_limit":{"primary_window":{"limit_window_seconds":18000}}},"error":true},
+  {"name":"null_percent","body":{"rate_limit":{"primary_window":{"used_percent":null}}},"error":true},
+  {"name":"string_percent","body":{"rate_limit":{"primary_window":{"used_percent":"0"}}},"error":true},
+  {"name":"negative_percent","body":{"rate_limit":{"primary_window":{"used_percent":-1}}},"error":true},
+  {"name":"excess_percent","body":{"rate_limit":{"primary_window":{"used_percent":101}}},"error":true},
+  {"name":"negative_reset","body":{"rate_limit":{"primary_window":{"used_percent":10,"reset_at":-1}}},"error":true},
+  {"name":"zero_duration","body":{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":0}}},"error":true},
+  {"name":"duplicate_duration","body":{"rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":604800},"secondary_window":{"used_percent":30,"limit_window_seconds":604800}}},"error":true},
+  {"name":"error_envelope","body":{"error":{"message":"synthetic failure"}},"error":true}
+]

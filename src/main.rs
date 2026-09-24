@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod codex_quota;
 mod demo;
 mod demo_motion;
 mod diagnose;
