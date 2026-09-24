@@ -994,6 +994,12 @@ impl Canvas {
         weight: i32,
         align: DRAW_TEXT_FORMAT,
     ) {
+        // An empty Vec exposes a dangling (non-null) pointer. This USER32
+        // implementation dereferences it even with cchText=0. Empty labels
+        // need no GDI resources or native draw call.
+        if text.is_empty() {
+            return;
+        }
         let font = CreateFontW(
             -scale(size, self.dpi),
             0,
@@ -2603,6 +2609,26 @@ pub fn run(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_pro_reset_label_is_safe_to_paint() {
+        use super::*;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let canvas = Canvas {
+                dc,
+                dpi: 96,
+                bg: 0,
+                fg: 0xffffff,
+                muted: 0x888888,
+                border: 0x444444,
+                dark: true,
+            };
+            canvas.label("", 20, 159, 360, 17, 12, canvas.muted);
+            canvas.label("尊贵的Pro没有限制", 164, 97, 216, 38, 17, canvas.muted);
+            let _ = DeleteDC(dc);
+        }
+    }
     // Real HWND regression on the interactive desktop. Uses only temporary
     // windows owned by this test, never clicks or changes Explorer/system UI.
     #[test]
