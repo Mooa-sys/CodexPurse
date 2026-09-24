@@ -1,0 +1,28 @@
+{
+  "date": "2026-09-24",
+  "evidence": "actual_production_ui_and_read_only_quota",
+  "runtime_log_allowlist": [
+    "[1790231663] real_view quota=额度：获取中 · 未知 session=None weekly=None event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231663] real_view quota=额度：已更新 · 09-24 14:34 session=None weekly=Some(91.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231726] real_view quota=额度：已更新 · 09-24 14:35 session=None weekly=Some(91.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231788] real_view quota=额度：已更新 · 09-24 14:36 session=None weekly=Some(91.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231850] real_view quota=额度：已更新 · 09-24 14:37 session=None weekly=Some(91.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231912] real_view quota=额度：已更新 · 09-24 14:38 session=None weekly=Some(90.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790231973] real_view quota=额度：已更新 · 09-24 14:39 session=None weekly=Some(90.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false",
+    "[1790232026] return_to_codex foreground_matched=true; window_only=true",
+    "[1790232035] real_view quota=额度：已更新 · 09-24 14:40 session=None weekly=Some(90.0) event=事件：本地记录 · 实验性 task=Some(\"会话 f73531 · 轮 3564b7\") state=8 seen=false"
+  ],
+  "quota_observed_remaining_weekly": [
+    91,
+    90
+  ],
+  "session_window_observed": false,
+  "live_network_diagnostic": [
+    "NetworkUnavailable (first attempt)",
+    "passed (second attempt): session_used=None, weekly_used=9.0"
+  ],
+  "desktop_live_start_to_complete_verified": false,
+  "desktop_event_observed": "live items without a captured start remain unknown",
+  "codex_activation_verified": true,
+  "precise_thread_navigation_claimed": false
+}

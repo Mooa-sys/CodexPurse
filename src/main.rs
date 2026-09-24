@@ -3,14 +3,25 @@
 mod codex_quota;
 mod demo;
 mod demo_motion;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod diagnose;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod localization;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod models;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod native_interop;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod poller;
+mod production;
+mod task_events;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod theme;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod tray_icon;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod updater;
+#[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod window;
 
 fn main() {
@@ -47,12 +58,8 @@ fn main() {
         diagnose::log(if args.iter().any(|arg| arg == "--demo") {
             "entering demo::run"
         } else {
-            "entering window::run"
+            "entering shared native presentation (real sources)"
         });
     }
-    if args.iter().any(|arg| arg == "--demo") {
-        demo::run(&args);
-    } else {
-        window::run();
-    }
+    demo::run(&args);
 }

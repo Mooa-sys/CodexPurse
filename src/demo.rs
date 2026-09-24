@@ -1,4 +1,4 @@
-//! Native, deliberately offline design preview. No poller, credentials or settings writes.
+//! Shared native presentation. --demo selects offline fixtures; default uses real sources.
 use crate::demo_motion::{
     glow, quota_particle, work_glow, work_opacity, work_schedule, PanelMotion, ValueMotion,
     WorkSchedule,
@@ -29,6 +29,8 @@ const TIMER_LAYOUT: usize = 51;
 const TIMER_DISMISS: usize = 52;
 const TIMER_WORK_WAKE: usize = 53;
 const TIMER_SINGLE_CLICK: usize = 54;
+const TIMER_DATA: usize = 55;
+const OPEN_EXISTING: u32 = WM_APP + 63;
 const DOUBLE_CLICK_LIMIT_MS: u32 = 250;
 const SCENES: [&str; 11] = [
     "执行中",
@@ -105,6 +107,8 @@ fn quota_effect_active(s: &State) -> bool {
 struct State {
     widget: HWND,
     panel: HWND,
+    runtime: Option<crate::production::Runtime>,
+    live: Option<crate::production::View>,
     dpi: u32,
     dark: bool,
     theme_mode: u8,
@@ -134,6 +138,7 @@ struct State {
     notice: String,
     available: bool,
     menu_open: bool,
+    standalone_panel: bool,
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 fn read<T>(f: impl FnOnce(&State) -> T) -> T {
@@ -235,6 +240,9 @@ fn quota_bar_color(remaining: f64, dark: bool) -> u32 {
     points[5].1
 }
 unsafe fn cycle_demo_quota(reverse: bool) {
+    if read(|s| s.runtime.is_some()) {
+        return;
+    }
     edit(|s| {
         s.quota_index =
             (s.quota_index + if reverse { DEMO_QUOTAS.len() - 1 } else { 1 }) % DEMO_QUOTAS.len();
@@ -415,6 +423,13 @@ unsafe fn position() {
 unsafe fn position_panel(panel: HWND) {
     let height = read(|s| if s.settings { PANEL_H } else { DETAIL_H });
     let (r, bar, dpi, available) = read(|s| (s.widget_rect, s.taskbar, s.dpi, s.available));
+    // Details are always a tool popup, including --open-panel and tray fallback.
+    // Expanding the widget must never create a second taskbar application icon.
+    let style = GetWindowLongPtrW(panel, GWL_EXSTYLE);
+    let next = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+    if next != style {
+        SetWindowLongPtrW(panel, GWL_EXSTYLE, next);
+    }
     let monitor = MonitorFromPoint(
         POINT {
             x: bar.left,
@@ -585,6 +600,9 @@ unsafe fn schedule_single_click() {
     }
 }
 unsafe fn toggle_panel() {
+    toggle_panel_with_read(true);
+}
+unsafe fn toggle_panel_with_read(mark_read: bool) {
     if read(|s| s.open) {
         close_panel();
         return;
@@ -597,8 +615,13 @@ unsafe fn toggle_panel() {
         }
         s.panel_motion
             .target(true, Instant::now(), s.reduced || s.system_reduced);
-        if matches!(s.scene, 3 | 4 | 7) {
+        if mark_read && matches!(s.scene, 3 | 4 | 7) {
             s.seen = true;
+        }
+        if mark_read {
+            if let Some(runtime) = &mut s.runtime {
+                runtime.acknowledge();
+            }
         }
         s.panel
     });
@@ -611,6 +634,9 @@ unsafe fn toggle_panel() {
     sync_animation_timers();
 }
 unsafe fn scene(index: usize) {
+    if read(|s| s.runtime.is_some()) {
+        return;
+    }
     edit(|s| {
         s.scene = index;
         s.seen = false;
@@ -626,7 +652,7 @@ unsafe fn scene(index: usize) {
 }
 unsafe fn open_settings() {
     if !read(|s| s.open) {
-        toggle_panel();
+        toggle_panel_with_read(false);
     }
     edit(|s| {
         s.settings = true;
@@ -645,7 +671,11 @@ unsafe fn context_menu(hwnd: HWND, from_tray: bool) {
         let _ = AppendMenuW(menu, MF_STRING, 206, w!("设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
-    for (i, name) in SCENES.iter().enumerate() {
+    for (i, name) in SCENES
+        .iter()
+        .enumerate()
+        .filter(|_| read(|s| s.runtime.is_none()))
+    {
         let shortcut = if i < 9 {
             format!("{}", i + 1)
         } else if i == 9 {
@@ -668,8 +698,15 @@ unsafe fn context_menu(hwnd: HWND, from_tray: bool) {
         (203, "重置到主屏安全位置"),
         (205, "Q  切换模拟额度：72 / 40 / 20 / 5 / 1 / 0 / 100%"),
         (207, "Shift+Q  反向切换额度"),
+        (208, "立即刷新额度"),
         (204, "退出"),
     ] {
+        if read(|s| s.runtime.is_some()) && matches!(id, 205 | 207) {
+            continue;
+        }
+        if read(|s| s.runtime.is_none()) && id == 208 {
+            continue;
+        }
         let text = native::wide_str(label);
         let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(text.as_ptr()));
     }
@@ -693,6 +730,11 @@ unsafe fn context_menu(hwnd: HWND, from_tray: bool) {
     let _ = DestroyMenu(menu);
     match command {
         100..=110 => scene(command - 100),
+        208 => read(|s| {
+            if let Some(runtime) = &s.runtime {
+                runtime.refresh();
+            }
+        }),
         201 => cycle_theme(),
         206 => open_settings(),
         205 => cycle_demo_quota(false),
@@ -754,11 +796,19 @@ unsafe fn return_to_codex() {
     let mut target = HWND::default();
     let _ = EnumWindows(Some(find), LPARAM(&mut target as *mut _ as isize));
     if target != HWND::default() {
-        close_panel();
         if IsIconic(target).as_bool() {
             let _ = ShowWindow(target, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(target);
+        let activated = SetForegroundWindow(target).as_bool() || GetForegroundWindow() == target;
+        diagnose::log(format!(
+            "return_to_codex foreground_matched={activated}; window_only=true"
+        ));
+        if activated {
+            close_panel();
+        } else {
+            edit(|s| s.notice = "无法激活 Codex，请从任务栏打开".into());
+            invalidate();
+        }
     } else {
         edit(|s| s.notice = "未找到 Codex 窗口，请从任务栏打开".into());
         invalidate();
@@ -1144,7 +1194,11 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
         if running {
             let old_spacing = SetTextCharacterExtra(c.dc, scale(1, c.dpi));
             c.text(
-                "工作中",
+                if s.runtime.is_some() {
+                    "任务已开始"
+                } else {
+                    "工作中"
+                },
                 0,
                 0,
                 WIDGET_W,
@@ -1163,7 +1217,15 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
         let remaining = s.quota_value.value();
         let faded = |color| blend(color, base, opacity);
         c.text(
-            "5 小时剩余",
+            if let Some(v) = &s.live {
+                if v.selected_window == 1 {
+                    "周额度剩余"
+                } else {
+                    "5 小时剩余"
+                }
+            } else {
+                "5 小时剩余"
+            },
             16,
             2,
             96,
@@ -1174,7 +1236,10 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
             DT_LEFT,
         );
         c.label(
-            "15:00 重置",
+            &s.live
+                .as_ref()
+                .map(|v| v.rows[v.selected_window].reset.clone())
+                .unwrap_or_else(|| "15:00 重置".into()),
             16,
             22,
             96,
@@ -1185,7 +1250,11 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
         let track = faded(if c.dark { 0x373d38 } else { 0xe2e9e3 });
         c.rounded(114, 10, 110, 20, 10, track, track);
         let width = s.quota_width.value().round() as i32;
-        if width > 0 {
+        if width > 0
+            && s.live
+                .as_ref()
+                .is_none_or(|v| v.current_remaining().is_some())
+        {
             let fill = faded(quota_bar_color(remaining, c.dark));
             paint_quota_fill(
                 c,
@@ -1197,7 +1266,15 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
             );
         }
         c.text(
-            &format!("{remaining:.0}%"),
+            &if s
+                .live
+                .as_ref()
+                .is_some_and(|v| v.current_remaining().is_none())
+            {
+                "—".into()
+            } else {
+                format!("{remaining:.0}%")
+            },
             114,
             10,
             110,
@@ -1303,6 +1380,194 @@ unsafe fn paint_quota_fill(
     let _ = DeleteObject(shape);
     let _ = DeleteObject(track);
 }
+unsafe fn update_live() {
+    let previous_cycle = read(|s| s.start);
+    let changed = edit(|s| {
+        let Some(runtime) = &mut s.runtime else {
+            return false;
+        };
+        let Some(view) = runtime.snapshot(s.open && !s.settings) else {
+            return false;
+        };
+        let old = s.live.as_ref();
+        let identity_changed = old.is_none_or(|v| {
+            v.generation != view.generation || v.selected_window != view.selected_window
+        });
+        let remaining = view.current_remaining();
+        if identity_changed || old.and_then(|v| v.current_remaining()) != remaining {
+            let value = remaining.unwrap_or(0.);
+            let now = Instant::now();
+            // Never interpolate from a different account or a missing/stale value.
+            let snap = identity_changed
+                || remaining.is_none()
+                || old.and_then(|v| v.current_remaining()).is_none()
+                || s.reduced
+                || s.system_reduced;
+            s.quota_value.target(value, now, snap);
+            s.quota_width
+                .target(quota_bar_width(value) as f64, now, snap);
+        }
+        let task_changed = old.is_none_or(|v| {
+            v.task.as_ref().map(|t| &t.key) != view.task.as_ref().map(|t| &t.key)
+                || v.scene != view.scene
+        });
+        if task_changed {
+            s.start = Instant::now();
+        }
+        s.scene = view.scene;
+        s.seen = view.seen;
+        s.event_time = view
+            .task
+            .as_ref()
+            .and_then(|t| native::system_time_to_local(t.at))
+            .map(|t| format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond))
+            .unwrap_or_else(|| "—".into());
+        let changed = task_changed
+            || old.is_none_or(|v| {
+                v.quota_status != view.quota_status
+                    || v.rows != view.rows
+                    || v.generation != view.generation
+                    || v.event_status != view.event_status
+                    || v.seen != view.seen
+                    || v.current_remaining() != remaining
+                    || v.task_count != view.task_count
+            });
+        s.live = Some(view);
+        changed
+    });
+    if changed {
+        if read(|s| s.start) != previous_cycle {
+            let _ = KillTimer(read(|s| s.widget), TIMER_WORK_WAKE);
+            edit(|s| s.wake_timer = false);
+        }
+        read(|s| {
+            if let Some(v) = &s.live {
+                diagnose::log(format!("real_view quota={} session={:?} weekly={:?} event={} task={:?} state={} seen={}",v.quota_status,v.rows[0].remaining,v.rows[1].remaining,v.event_status,v.task.as_ref().map(|t|&t.label),v.scene,v.seen));
+            }
+        });
+        invalidate();
+        sync_animation_timers();
+    }
+}
+
+unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
+    let good = v.current_remaining().is_some();
+    c.label(
+        &v.quota_status,
+        20,
+        61,
+        360,
+        20,
+        11,
+        if good {
+            state_color(3, c.dark)
+        } else {
+            c.muted
+        },
+    );
+    c.label(&v.event_status, 20, 80, 360, 16, 10, c.muted);
+    for (index, y) in [97, 192].into_iter().enumerate() {
+        let row = &v.rows[index];
+        c.label(
+            ["5 小时额度", "周额度"][index],
+            20,
+            y + 9,
+            140,
+            20,
+            14,
+            c.fg,
+        );
+        let value = if index == v.selected_window && !row.stale {
+            row.remaining.map(|_| s.quota_value.value())
+        } else {
+            row.remaining
+        };
+        let text = match value {
+            Some(p) if row.stale => format!("上次 {p:.0}%"),
+            Some(p) => format!("剩余 {p:.0}%"),
+            None => "未提供".into(),
+        };
+        let color = if row.stale || value.is_none() {
+            c.muted
+        } else {
+            quota_color(value.unwrap(), c.dark)
+        };
+        c.text(&text, 164, y, 216, 38, 26, color, 500, DT_RIGHT);
+        c.fill(20, y + 48, 360, 4, c.border);
+        if let Some(p) = value {
+            c.fill(20, y + 48, (360. * p / 100.).round() as i32, 4, color);
+        }
+        c.label(
+            if value.is_some() {
+                &row.reset
+            } else {
+                "该窗口暂无有效额度"
+            },
+            20,
+            y + 62,
+            360,
+            17,
+            12,
+            c.muted,
+        );
+    }
+    c.fill(20, 287, 360, 1, c.border);
+    let heading = if !s.notice.is_empty() {
+        s.notice.clone()
+    } else if v.task_count > 1 {
+        format!("当前任务 · {} 轮（点击切换）", v.task_count)
+    } else {
+        "当前任务".into()
+    };
+    c.label(
+        &heading,
+        20,
+        304,
+        360,
+        22,
+        if s.notice.is_empty() { 15 } else { 12 },
+        c.fg,
+    );
+    if let Some(task) = &v.task {
+        let color = state_color(v.scene, c.dark);
+        status_icon(
+            c.dc,
+            scale(20, c.dpi),
+            scale(344, c.dpi),
+            scale(16, c.dpi),
+            v.scene,
+            color,
+        );
+        c.label(&task.label, 44, 342, 220, 20, 12, c.fg);
+        c.text(
+            if v.scene == 0 {
+                "任务已开始"
+            } else {
+                SCENES[v.scene]
+            },
+            266,
+            342,
+            114,
+            20,
+            13,
+            color,
+            400,
+            DT_RIGHT,
+        );
+    } else {
+        c.label(
+            "暂无可确认的任务 · 不推断为空闲",
+            20,
+            342,
+            360,
+            20,
+            13,
+            c.muted,
+        );
+    }
+    c.button("↗ 返回 Codex", 378, true, s.focus == 0);
+}
+
 unsafe fn paint_panel(c: &Canvas, s: &State) {
     c.rounded(
         0,
@@ -1358,14 +1623,22 @@ unsafe fn paint_panel(c: &Canvas, s: &State) {
         for (y, label, value) in [
             (328, "任务通知 / 声音", "暂不发送"),
             (370, "低额度提醒", "暂不触发"),
-            (412, "开机启动", "关闭 · 本轮不提供"),
+            if s.runtime.is_some() {
+                (412, "额度来源", "ChatGPT 兼容接口 · 非公开")
+            } else {
+                (412, "开机启动", "关闭 · 本轮不提供")
+            },
         ] {
             c.label(label, 20, y, 160, 30, 14, c.fg);
             c.text(value, 176, y, 204, 30, 12, c.muted, 400, DT_RIGHT);
         }
         c.button("退出", 472, false, s.focus == 4);
         c.label(
-            "可拖动组件；1–9 / 0 / S 切换场景",
+            if s.runtime.is_some() {
+                "可拖动组件；设置仅本次运行有效"
+            } else {
+                "可拖动组件；1–9 / 0 / S 切换场景"
+            },
             20,
             518,
             360,
@@ -1386,6 +1659,10 @@ unsafe fn paint_panel(c: &Canvas, s: &State) {
         return;
     }
     paint_codex_logo(c);
+    if let Some(view) = &s.live {
+        paint_live_panel(c, s, view);
+        return;
+    }
     let stale = matches!(s.scene, 6 | 10);
     let signed_out = s.scene == 9;
     let status = match s.scene {
@@ -1636,6 +1913,12 @@ unsafe fn panel_action(action: usize) {
                 edit(|s| {
                     s.settings = false;
                     s.focus = 0;
+                    if matches!(s.scene, 3 | 4 | 7) {
+                        s.seen = true;
+                    }
+                    if let Some(runtime) = &mut s.runtime {
+                        runtime.acknowledge();
+                    }
                 });
             }
             1 => {
@@ -1664,6 +1947,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     let widget = read(|s| hwnd == s.widget);
     match msg {
+        OPEN_EXISTING if widget => {
+            edit(|s| s.standalone_panel = true);
+            position_panel(read(|s| s.panel));
+            if !read(|s| s.open) {
+                toggle_panel();
+            } else {
+                let _ = SetForegroundWindow(read(|s| s.panel));
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if widget && wp.0 == TIMER_DATA => {
+            update_live();
+            return LRESULT(0);
+        }
         WM_TIMER if widget && wp.0 == TIMER_SINGLE_CLICK => {
             if let Some(deadline) = read(|s| s.click_deadline) {
                 if read(|s| s.drag.is_none()) && Instant::now() >= deadline {
@@ -1743,7 +2040,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if widget && wp.0 == TIMER_DISMISS => {
             // Check outside clicks even on non-activating taskbar/system surfaces.
-            if read(|s| s.open && !s.menu_open) && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 {
+            if read(|s| s.open && !s.menu_open && !s.standalone_panel)
+                && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+            {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let p = native::get_window_rect_safe(read(|s| s.panel)).unwrap_or_default();
@@ -1836,6 +2135,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 } else {
                     None
                 }
+            } else if read(|s| s.runtime.is_some())
+                && (20..380).contains(&x)
+                && (304..370).contains(&y)
+            {
+                edit(|s| {
+                    if let Some(runtime) = &mut s.runtime {
+                        runtime.next();
+                    }
+                });
+                update_live();
+                None
             } else if (20..380).contains(&x) && (378..414).contains(&y) {
                 Some(0)
             } else {
@@ -1882,7 +2192,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
-        WM_ACTIVATE if !widget && wp.0 & 0xffff == WA_INACTIVE as usize => {
+        WM_ACTIVATE
+            if !widget
+                && !read(|s| s.standalone_panel)
+                && wp.0 & 0xffff == WA_INACTIVE as usize =>
+        {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             if !inside(pt, read(|s| s.widget_rect)) {
@@ -1929,9 +2243,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 TIMER_DISMISS,
                 TIMER_WORK_WAKE,
                 TIMER_SINGLE_CLICK,
+                TIMER_DATA,
             ] {
                 let _ = KillTimer(hwnd, timer);
             }
+            edit(|s| {
+                s.runtime.take();
+            });
             tray_icon::remove_all(hwnd);
             let _ = DestroyWindow(read(|s| s.panel));
             PostQuitMessage(0);
@@ -1946,10 +2264,40 @@ fn inside(p: POINT, r: RECT) -> bool {
 }
 
 pub fn run(args: &[String]) {
+    let is_demo = args.iter().any(|a| a == "--demo");
     unsafe {
+        let class = if is_demo {
+            w!("CodexUsageDemo")
+        } else {
+            w!("CodexUsageProduction")
+        };
+        let title = if is_demo {
+            w!("Codex · 模拟任务")
+        } else {
+            w!("Codex · 真实数据")
+        };
+        if let Ok(existing) = FindWindowW(class, title) {
+            if args.iter().any(|a| a == "--exit") {
+                let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+            } else if args.iter().any(|a| a == "--open-panel") {
+                let _ = PostMessageW(existing, OPEN_EXISTING, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        if args.iter().any(|a| a == "--exit") {
+            return;
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(mutex) = CreateMutexW(None, false, w!("Local\\CodexUsageDesignDemo")) else {
+        let Ok(mutex) = CreateMutexW(
+            None,
+            false,
+            if is_demo {
+                w!("Local\\CodexUsageDesignDemo")
+            } else {
+                w!("Local\\CodexUsageProduction")
+            },
+        ) else {
             return;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -1961,15 +2309,19 @@ pub fn run(args: &[String]) {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
-            lpszClassName: w!("CodexUsageDemo"),
+            lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
         let widget = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            w!("CodexUsageDemo"),
-            w!("Codex · 模拟任务"),
+            class,
+            if is_demo {
+                w!("Codex · 模拟任务")
+            } else {
+                w!("Codex · 真实数据")
+            },
             WS_POPUP,
             0,
             0,
@@ -1983,14 +2335,18 @@ pub fn run(args: &[String]) {
         .expect("create demo widget");
         let panel = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
-            w!("CodexUsageDemo"),
-            w!("Codex · 详情"),
+            class,
+            if is_demo {
+                w!("Codex · 演示详情")
+            } else {
+                w!("Codex · 详情")
+            },
             WS_POPUP,
             0,
             0,
             400,
             PANEL_H,
-            widget,
+            None, // A hidden taskbar widget must not hide the fallback details window.
             None,
             instance,
             None,
@@ -1998,23 +2354,39 @@ pub fn run(args: &[String]) {
         .expect("create demo panel");
         round_window(panel, 400, PANEL_H, 32);
         let _ = SetLayeredWindowAttributes(panel, COLORREF(0), 0, LWA_ALPHA);
-        let selected = args
-            .windows(2)
-            .find(|a| a[0] == "--scene")
-            .and_then(|a| SCENE_ARGS.iter().position(|s| *s == a[1]))
-            .unwrap_or(0);
+        let selected = if is_demo {
+            args.windows(2)
+                .find(|a| a[0] == "--scene")
+                .and_then(|a| SCENE_ARGS.iter().position(|s| *s == a[1]))
+                .unwrap_or(0)
+        } else {
+            8
+        };
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 widget,
                 panel,
+                runtime: if is_demo {
+                    None
+                } else {
+                    Some(crate::production::Runtime::start())
+                },
+                live: if is_demo {
+                    None
+                } else {
+                    Some(crate::production::initial_view())
+                },
                 dpi: 96,
                 dark: theme::is_dark_mode(),
                 theme_mode: 0,
                 scene: selected,
                 quota_index: 0,
-                quota_value: ValueMotion::new(DEMO_QUOTAS[0], Instant::now()),
+                quota_value: ValueMotion::new(
+                    if is_demo { DEMO_QUOTAS[0] } else { 0. },
+                    Instant::now(),
+                ),
                 quota_width: ValueMotion::new(
-                    quota_bar_width(DEMO_QUOTAS[0]) as f64,
+                    quota_bar_width(if is_demo { DEMO_QUOTAS[0] } else { 0. }) as f64,
                     Instant::now(),
                 ),
                 seen: false,
@@ -2039,6 +2411,7 @@ pub fn run(args: &[String]) {
                 notice: String::new(),
                 available: false,
                 menu_open: false,
+                standalone_panel: args.iter().any(|a| a == "--open-panel"),
             })
         });
         tray_icon::sync(
@@ -2047,11 +2420,15 @@ pub fn run(args: &[String]) {
                 tooltip: "Codex · 右键打开设置 / 退出".into(),
             }),
         );
+        if !is_demo {
+            update_live();
+            SetTimer(widget, TIMER_DATA, 250, None);
+        }
         position();
         diagnose::log(read(|s| {
             format!(
-                "demo offline=true dpi={} widget={:?} free_gaps={:?}",
-                s.dpi, s.widget_rect, s.gaps
+                "presentation demo={} dpi={} widget={:?} free_gaps={:?}",
+                is_demo, s.dpi, s.widget_rect, s.gaps
             )
         }));
         SetTimer(widget, TIMER_LAYOUT, 2000, None);

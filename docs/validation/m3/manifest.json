@@ -1,0 +1,67 @@
+[
+  {
+    "file": "real-quota-unknown-dark.jpg",
+    "sha256": "9ec771b23610d14196aae0c3f59fcfc9592bab072ae2ba8b73c14f10bab9796b",
+    "evidence": "actual_quota_ui_task_unknown"
+  },
+  {
+    "file": "real-quota-unknown-light.jpg",
+    "sha256": "613d85108129bcb1bb518cd4f2e4bb0a98dbbc5959b99f6817f84a4971e1e999",
+    "evidence": "actual_quota_ui_task_unknown"
+  },
+  {
+    "file": "real-quota-refreshed-dark.jpg",
+    "sha256": "b20589ec4c7317d541a6e1a30ca548a2a7312cd0d1d00b24343bf5dc82e5da6c",
+    "evidence": "actual_quota_ui_task_unknown"
+  },
+  {
+    "file": "isolated-signedout-source-lost-dark.jpg",
+    "sha256": "34877d226ad9562918d1267cc764cf443ddeac353252dbc1346490eadab8c16d",
+    "evidence": "isolated_no_credentials_ui"
+  },
+  {
+    "file": "isolated-signedout-source-lost-light.jpg",
+    "sha256": "9660b011e02f5e88e3811980e91570c67fd8aedbf54c9f4f53d24206ba51a64e",
+    "evidence": "isolated_no_credentials_ui"
+  },
+  {
+    "file": "demo-completed-dark.jpg",
+    "sha256": "e13a56ce28352a02642b1eb4279a9ed44585f8e38de865bd3b80c503b377b572",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-completed-light.jpg",
+    "sha256": "0a7285e8ae5fb407f9bf7df691b814550b4b2dba468cc8827b8c1bdf442bbed9",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-permission-dark.jpg",
+    "sha256": "c8bd2da8c8d83693b7350b7cec7717aeac58404ad1e16184f0812af0d3ea61c1",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-permission-light.jpg",
+    "sha256": "49faaaf7178874d60a8415883969d09e6a289de620ca3f9817623b040e62a936",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-question-dark-verified.jpg",
+    "sha256": "4ed6b2877ed4efc61ac5811468296d0eb09b68dabf3a48d4efca5dbb7cc321e6",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-question-light.jpg",
+    "sha256": "86eeb29e71417dacd9b1ee9959b05090f984f2caff88cd883db7ce4fde9a999f",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-running-reduced-dark.jpg",
+    "sha256": "4dfe28f5ae2d84810a4afbec37c713a6630563299ea7f47483884ff732bc9c96",
+    "evidence": "demo_visual_only"
+  },
+  {
+    "file": "demo-running-reduced-light.jpg",
+    "sha256": "8b482efdf2ebf85a0bc329588dfc58649761277bada218bbebfe3923e5c5a665",
+    "evidence": "demo_visual_only"
+  }
+]
