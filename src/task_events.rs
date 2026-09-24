@@ -33,6 +33,8 @@ pub enum Health {
 pub struct Task {
     pub key: String,
     pub label: String,
+    /// Display-only local metadata. Never include in diagnostic logs.
+    pub title: Option<String>,
     pub status: Status,
     pub at: SystemTime,
     thread: String,
@@ -202,6 +204,7 @@ impl Reducer {
         }
         let task = self.tasks.entry(key.clone()).or_insert_with(|| Task {
             label: format!("会话 {} · 轮 {}", &thread[..6], &digest(turn)[..6]),
+            title: None,
             key,
             thread: thread.into(),
             status: Status::Unknown,
@@ -350,6 +353,66 @@ fn discover(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files.into_iter().take(32).map(|(_, p)| p).collect())
 }
 
+fn apply_titles(bytes: &[u8], tasks: &mut [Task]) {
+    // Refresh from scratch so deletions/unreadable metadata cannot keep an old
+    // title indefinitely. Metadata failure never changes task status.
+    for task in tasks.iter_mut() {
+        task.title = None;
+    }
+    if bytes.len() > LIMIT {
+        return;
+    }
+    let relevant: HashSet<_> = tasks.iter().map(|t| t.thread.as_str()).collect();
+    let mut titles: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") {
+            continue;
+        } // incomplete concurrent append
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = record["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+        else {
+            continue;
+        };
+        let key = digest(id);
+        if !relevant.contains(key.as_str()) {
+            continue;
+        }
+        let Some(updated) = record["updated_at"].as_str().and_then(stamp) else {
+            continue;
+        };
+        let title = record["thread_name"]
+            .as_str()
+            .map(|text| {
+                text.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .filter(|c| {
+                        !c.is_control()
+                            && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+                    .take(160)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        if titles
+            .get(&key)
+            .is_none_or(|(previous, _)| updated >= *previous)
+        {
+            titles.insert(key, (updated, title));
+        }
+    }
+    for task in tasks.iter_mut() {
+        task.title = titles
+            .get(&task.thread)
+            .and_then(|(_, title)| title.clone());
+    }
+}
+
 pub fn spawn(output: Arc<Mutex<Snapshot>>) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let control = stop.clone();
@@ -357,9 +420,11 @@ pub fn spawn(output: Arc<Mutex<Snapshot>>) -> Arc<AtomicBool> {
         let home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
-        let Some(root) = home.map(|p| p.join("sessions")) else {
+        let Some(home) = home else {
             return;
         };
+        let root = home.join("sessions");
+        let index = home.join("session_index.jsonl");
         let mut cursors: HashMap<PathBuf, Cursor> = HashMap::new();
         let mut known = HashSet::new();
         let mut reducer = Reducer {
@@ -423,7 +488,16 @@ pub fn spawn(output: Arc<Mutex<Snapshot>>) -> Arc<AtomicBool> {
                 initial = true;
                 reducer.invalidate(None);
             }
-            let snapshot = reducer.snapshot(Instant::now(), health);
+            let mut snapshot = reducer.snapshot(Instant::now(), health);
+            if !snapshot.tasks.is_empty() {
+                let mut bytes = Vec::new();
+                if File::open(&index)
+                    .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
+                    .is_ok()
+                {
+                    apply_titles(&bytes, &mut snapshot.tasks);
+                }
+            }
             if let Ok(mut slot) = output.lock() {
                 *slot = snapshot;
             }
@@ -443,6 +517,83 @@ mod tests {
     use super::*;
     fn event(kind: &str, turn: &str, second: u8) -> Value {
         serde_json::json!({"type":"event_msg","timestamp":format!("2026-09-24T10:00:{second:02}.000Z"),"payload":{"type":kind,"turn_id":turn}})
+    }
+    #[test]
+    fn titles_match_full_thread_and_rename_without_changing_turn_status() {
+        let mut r = Reducer::default();
+        let now = Instant::now();
+        r.feed(&event("task_complete", "one", 1), &digest("thread-a"), now);
+        r.feed(&event("task_started", "two", 2), &digest("thread-b"), now);
+        let mut tasks = r.snapshot(now, Health::Reading).tasks;
+        let keys: Vec<_> = tasks.iter().map(|t| (t.key.clone(), t.status)).collect();
+        let bytes = concat!(
+            "{\"id\":\"thread-a\",\"thread_name\":\"新标题\",\"updated_at\":\"2026-09-24T10:01:00Z\"}\n",
+            "{\"id\":\"thread-b\",\"thread_name\":\"另一个任务\",\"updated_at\":\"2026-09-24T10:01:00Z\"}\n",
+            "{\"id\":\"thread-a\",\"thread_name\":\"旧标题\",\"updated_at\":\"2026-09-24T10:00:00Z\"}\n",
+            "{\"id\":\"unrelated\",\"thread_name\":\"不应串台\",\"updated_at\":\"2026-09-24T10:02:00Z\"}\n"
+        );
+        apply_titles(bytes.as_bytes(), &mut tasks);
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|t| t.thread == digest("thread-a"))
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("新标题")
+        );
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|t| t.thread == digest("thread-b"))
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("另一个任务")
+        );
+        assert_eq!(
+            keys,
+            tasks
+                .iter()
+                .map(|t| (t.key.clone(), t.status))
+                .collect::<Vec<_>>()
+        );
+        apply_titles(b"invalid\n{\"id\":\"thread-a\"", &mut tasks);
+        assert!(tasks.iter().all(|t| t.title.is_none()));
+        assert_eq!(
+            keys,
+            tasks
+                .iter()
+                .map(|t| (t.key.clone(), t.status))
+                .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn titles_are_bounded_single_line_and_empty_names_fall_back() {
+        let mut r = Reducer::default();
+        let now = Instant::now();
+        r.feed(&event("task_started", "one", 1), &digest("thread-a"), now);
+        let mut tasks = r.snapshot(now, Health::Reading).tasks;
+        for name in [
+            "\n  \t".into(),
+            format!("\n标题\t{}\u{202e}", "长".repeat(300)),
+        ] {
+            let mut bytes = serde_json::to_vec(&serde_json::json!({
+                "id":"thread-a","thread_name":name,"updated_at":"2026-09-24T10:01:00Z"
+            }))
+            .unwrap();
+            bytes.push(b'\n');
+            apply_titles(&bytes, &mut tasks);
+            if name.trim().is_empty() {
+                assert!(tasks[0].title.is_none());
+            } else {
+                let title = tasks[0].title.as_ref().unwrap();
+                assert_eq!(title.chars().count(), 160);
+                assert!(!title.contains(['\n', '\t', '\u{202e}']));
+            }
+        }
+        apply_titles(&vec![b' '; LIMIT + 1], &mut tasks);
+        assert!(tasks[0].title.is_none());
     }
     #[test]
     fn selected_task_is_pinned_and_view_only_acknowledges_results() {

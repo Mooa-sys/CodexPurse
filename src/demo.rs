@@ -1549,6 +1549,8 @@ unsafe fn update_live() {
         let changed = task_changed
             || old.is_none_or(|v| {
                 v.quota_status != view.quota_status
+                    || v.task.as_ref().and_then(|t| t.title.as_ref())
+                        != view.task.as_ref().and_then(|t| t.title.as_ref())
                     || v.rows != view.rows
                     || v.generation != view.generation
                     || v.event_status != view.event_status
@@ -1677,7 +1679,17 @@ unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
             v.scene,
             color,
         );
-        c.label(&task.label, 44, 342, 220, 20, 12, c.fg);
+        c.text(
+            task.title.as_deref().unwrap_or(&task.label),
+            44,
+            342,
+            216,
+            20,
+            12,
+            c.fg,
+            400,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
         c.text(
             if v.scene == 0 {
                 "任务已开始"
