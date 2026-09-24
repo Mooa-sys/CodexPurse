@@ -25,6 +25,7 @@ pub struct View {
     pub rows: [QuotaRow; 2],
     pub selected_window: usize,
     pub quota_status: String,
+    pub quota_status_label: String,
     pub event_status: String,
     pub scene: usize,
     pub seen: bool,
@@ -128,7 +129,8 @@ pub fn view(
             _ => "",
         })
         .unwrap_or("");
-    let quota_status = format!("{status}{error} · {}", time_label(quota.last_success));
+    let quota_status_label = format!("{status}{error}");
+    let quota_status = format!("{quota_status_label} · {}", time_label(quota.last_success));
     let event_status = match events.health {
         Health::Reading => "事件：本地记录 · 实验性",
         Health::Quiet => "事件：无近期信号 · 状态未知",
@@ -149,6 +151,7 @@ pub fn view(
         rows,
         selected_window,
         quota_status,
+        quota_status_label,
         event_status,
         scene,
         seen,

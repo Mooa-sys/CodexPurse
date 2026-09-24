@@ -1727,7 +1727,7 @@ unsafe fn update_live() {
 unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
     let good = v.current_remaining().is_some();
     c.label(
-        &v.quota_status,
+        &v.quota_status_label,
         20,
         61,
         360,
@@ -1739,7 +1739,6 @@ unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
             c.muted
         },
     );
-    c.label(&v.event_status, 20, 80, 360, 16, 10, c.muted);
     for (index, y) in [97, 192].into_iter().enumerate() {
         let row = &v.rows[index];
         c.label(
