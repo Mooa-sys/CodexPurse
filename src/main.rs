@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod demo;
+mod demo_motion;
 mod diagnose;
 mod localization;
 mod models;
@@ -41,7 +43,15 @@ fn main() {
     }
 
     if diagnose_enabled {
-        diagnose::log("entering window::run");
+        diagnose::log(if args.iter().any(|arg| arg == "--demo") {
+            "entering demo::run"
+        } else {
+            "entering window::run"
+        });
     }
-    window::run();
+    if args.iter().any(|arg| arg == "--demo") {
+        demo::run(&args);
+    } else {
+        window::run();
+    }
 }
