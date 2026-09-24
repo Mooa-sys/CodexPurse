@@ -82,14 +82,14 @@ fn widget_schedule(scene: usize, seen: bool, seconds: f64, enabled: bool) -> Wor
     }
     match capsule_scene(scene, seen) {
         None => WorkSchedule::Idle,
-        Some(0 | 3) => work_schedule(seconds, true),
+        Some(0 | 3 | 8) => work_schedule(seconds, true),
         Some(_) => WorkSchedule::Frames,
     }
 }
 
 fn widget_opacity(scene: usize, seen: bool, seconds: f64, reduced: bool) -> f64 {
     match capsule_scene(scene, seen) {
-        Some(0 | 3) => work_opacity(seconds, reduced),
+        Some(0 | 3 | 8) => work_opacity(seconds, reduced),
         Some(_) => 1.0,
         None => 0.0,
     }
@@ -1394,7 +1394,7 @@ unsafe fn paint_widget(c: &Canvas, s: &State) {
     if opacity > 0. {
         // Smooth radial glow, rasterized at current DPI into the back buffer.
         let seconds = s.start.elapsed().as_secs_f64();
-        let pulse = if matches!(s.scene, 0 | 3) {
+        let pulse = if matches!(s.scene, 0 | 3 | 8) {
             work_glow(seconds, reduced)
         } else {
             glow(seconds, reduced)
@@ -3205,7 +3205,7 @@ mod tests {
     }
     use super::*;
     #[test]
-    fn all_unread_states_have_capsules_and_no_quota_view() {
+    fn all_unread_states_retain_status_identity() {
         for scene in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10] {
             assert_eq!(capsule_scene(scene, false), Some(scene));
         }
@@ -3219,6 +3219,28 @@ mod tests {
         for scene in [1, 2, 6, 8, 9, 10] {
             assert_eq!(capsule_scene(scene, true), Some(scene));
         }
+    }
+    #[test]
+    fn unknown_alternates_like_running_without_acknowledging_or_inventing_quota() {
+        for seen in [false, true] {
+            for seconds in [0., 5.9, 6.1, 6.2, 8., 11.1, 11.3, 11.4, 22.8] {
+                assert_eq!(
+                    widget_opacity(8, seen, seconds, false),
+                    work_opacity(seconds, false)
+                );
+                assert_eq!(
+                    widget_schedule(8, seen, seconds, true),
+                    work_schedule(seconds, true)
+                );
+                assert_eq!(widget_opacity(8, seen, seconds, true), 1.0);
+                assert_eq!(widget_schedule(8, seen, seconds, false), WorkSchedule::Idle);
+                assert_eq!(capsule_scene(8, seen), Some(8));
+            }
+        }
+        assert_eq!(widget_opacity(8, false, 8., false), 0.);
+        assert!(quota_effect_visible(8, false, 8., 87., true));
+        assert!(!quota_effect_visible(8, false, 2., 87., true));
+        assert!(!quota_effect_visible(8, false, 8., 0., true));
     }
     #[test]
     fn unread_completion_alternates_and_stops_after_viewing_or_reduced_motion() {
@@ -3242,7 +3264,7 @@ mod tests {
     }
     #[test]
     fn status_pulses_never_rotate_into_quota() {
-        for scene in [1, 2, 4, 6, 7, 8, 9, 10] {
+        for scene in [1, 2, 4, 6, 7, 9, 10] {
             for time in [0.0, 1.0, 3.5, 5.9, 21.0] {
                 assert_eq!(
                     widget_schedule(scene, false, time, true),
