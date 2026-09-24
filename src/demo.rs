@@ -143,7 +143,6 @@ struct State {
     notice: String,
     available: bool,
     menu_open: bool,
-    standalone_panel: bool,
     layout_retries: u8,
 }
 
@@ -2099,7 +2098,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let widget = read(|s| hwnd == s.widget);
     match msg {
         OPEN_EXISTING if widget => {
-            edit(|s| s.standalone_panel = true);
             position_panel(read(|s| s.panel));
             if !read(|s| s.open) {
                 toggle_panel();
@@ -2207,9 +2205,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if widget && wp.0 == TIMER_DISMISS => {
             // Check outside clicks even on non-activating taskbar/system surfaces.
-            if read(|s| s.open && !s.menu_open && !s.standalone_panel)
-                && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
-            {
+            if read(|s| s.open && !s.menu_open) && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let p = native::get_window_rect_safe(read(|s| s.panel)).unwrap_or_default();
@@ -2360,9 +2356,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_ACTIVATE
-            if !widget
-                && !read(|s| s.standalone_panel)
-                && wp.0 & 0xffff == WA_INACTIVE as usize =>
+            if !widget && !read(|s| s.menu_open) && wp.0 & 0xffff == WA_INACTIVE as usize =>
         {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2581,7 +2575,6 @@ pub fn run(args: &[String]) {
                 notice: String::new(),
                 available: false,
                 menu_open: false,
-                standalone_panel: args.iter().any(|a| a == "--open-panel"),
                 layout_retries: 0,
             })
         });
