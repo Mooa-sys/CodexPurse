@@ -151,3 +151,5 @@ Release 构建通过。正式实例以 `--diagnose` 启动，启动日志确认 
 撤掉直接 ShowWindow 显示隐藏窗口的路径。对已核对进程身份的 Codex，从进程读取并校验 AUMID，通过 Windows `IApplicationActivationManager::ActivateApplication` 发送正常应用激活请求，让应用处理自身恢复流程；在后台线程调用，防止 UI 等待 COM，重复点击合并，退出后不回传窗口消息。失败明确提示从任务栏打开，非打包窗口仅允许恢复已显示窗口。保留系统双击识别，不结束或重新登录 Codex，不注入按键，不读取或记录页面正文。依据：[Microsoft 应用激活文档](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)。
 
 验证：79 项常规测试通过、4 项默认忽略；显式运行原生窗口测试（不强制显示隐藏窗口、恢复最小化）1 通过；显式运行本机 Codex 注册应用激活测试 1 通过，返回 `registered_activation_accepted=true; input_ready=unverified`。此为真实系统激活入口实测，不是页面点击/输入通过的证据。原先隐藏 HWND 显示测试已改为禁止显示的回归；实际输入恢复仍需用户现场确认。
+
+现场验收补充：修复提交 `1fe2287` 构建并重启胶囊后，用户按“切到其他应用 → 双击胶囊唤起 Codex → 点击按钮和聚焦输入框”复测，明确反馈“能正常点击和输入了”。本机此次后台唤起及输入恢复通过；不外推为所有窗口、安装形态和 Windows 环境均通过。
