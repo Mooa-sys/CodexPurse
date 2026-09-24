@@ -5,6 +5,7 @@ use crate::demo_motion::{
 };
 use crate::{diagnose, native_interop as native, theme, tray_icon};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -30,6 +31,10 @@ const TIMER_DISMISS: usize = 52;
 const TIMER_WORK_WAKE: usize = 53;
 const TIMER_SINGLE_CLICK: usize = 54;
 const TIMER_DATA: usize = 55;
+const TIMER_VISIBILITY: usize = 56;
+const TIMER_LAYOUT_RETRY: usize = 57;
+const TASKBAR_RAISED: u32 = WM_APP + 64;
+static EVENT_WIDGET: AtomicIsize = AtomicIsize::new(0);
 const OPEN_EXISTING: u32 = WM_APP + 63;
 const DOUBLE_CLICK_LIMIT_MS: u32 = 250;
 const SCENES: [&str; 11] = [
@@ -139,6 +144,109 @@ struct State {
     available: bool,
     menu_open: bool,
     standalone_panel: bool,
+    layout_retries: u8,
+}
+
+// Out-of-context callbacks only post work: never enter RefCell state or UIA
+// from a potentially reentrant accessibility callback.
+unsafe extern "system" fn taskbar_event(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let widget = EVENT_WIDGET.load(Ordering::Relaxed);
+    if widget == 0 || hwnd.is_invalid() {
+        return;
+    }
+    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if hwnd == bar || GetAncestor(hwnd, GA_ROOT) == bar {
+            let _ = PostMessageW(HWND(widget as _), TASKBAR_RAISED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct TaskbarEvents(Vec<HWINEVENTHOOK>);
+impl TaskbarEvents {
+    unsafe fn start(widget: HWND) -> Self {
+        EVENT_WIDGET.store(widget.0 as isize, Ordering::Relaxed);
+        let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_REORDER]
+            .into_iter()
+            .map(|event| {
+                SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(taskbar_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            })
+            .filter(|hook| !hook.is_invalid())
+            .collect::<Vec<_>>();
+        diagnose::log(format!(
+            "taskbar visibility hooks={}/2; fallback_ms=250",
+            hooks.len()
+        ));
+        Self(hooks)
+    }
+}
+impl Drop for TaskbarEvents {
+    fn drop(&mut self) {
+        EVENT_WIDGET.store(0, Ordering::Relaxed);
+        for hook in self.0.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+    }
+}
+
+// Restore only an actually obscured, already visible widget in the last
+// verified taskbar geometry. Never show a safety-hidden widget, activate it,
+// or raise it above a menu/another application's window.
+unsafe fn restore_taskbar_order(widget: HWND, taskbar: HWND, verified_bar: RECT) -> bool {
+    if !IsWindowVisible(widget).as_bool()
+        || !IsWindowVisible(taskbar).as_bool()
+        || native::get_window_rect_safe(taskbar) != Some(verified_bar)
+    {
+        return false;
+    }
+    let Some(r) = native::get_window_rect_safe(widget) else {
+        return false;
+    };
+    let covering = WindowFromPoint(POINT {
+        x: (r.left + r.right) / 2,
+        y: (r.top + r.bottom) / 2,
+    });
+    if covering != taskbar && GetAncestor(covering, GA_ROOT) != taskbar {
+        return false;
+    }
+    SetWindowPos(
+        widget,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+    .is_ok()
+}
+
+unsafe fn maintain_visibility() {
+    let (widget, bar, available, menu) = read(|s| (s.widget, s.taskbar, s.available, s.menu_open));
+    if available && !menu {
+        if let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if restore_taskbar_order(widget, taskbar, bar) {
+                diagnose::log("taskbar visibility restored: covered_by_taskbar");
+            }
+        }
+    }
 }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 fn read<T>(f: impl FnOnce(&State) -> T) -> T {
@@ -354,15 +462,44 @@ unsafe fn round_window(hwnd: HWND, w: i32, h: i32, r: i32) {
     }
 }
 unsafe fn position() {
-    let space = taskbar_space();
+    // Retry a transient accessibility snapshot once before hiding. Never reuse
+    // stale gaps when both reads fail; a new taskbar button could occupy them.
+    let space = taskbar_space().or_else(|| {
+        if read(|s| s.available) {
+            taskbar_space()
+        } else {
+            None
+        }
+    });
     let (widget, panel, open) = read(|s| (s.widget, s.panel, s.open || s.panel_motion.active()));
     let Some((bar, gaps, dpi)) = space else {
+        if read(|s| s.available) {
+            diagnose::log("taskbar visibility hidden: layout_unavailable");
+        }
         edit(|s| s.available = false);
         let _ = ShowWindow(widget, SW_HIDE);
+        if edit(|s| {
+            if s.layout_retries < 3 {
+                s.layout_retries += 1;
+                true
+            } else {
+                false
+            }
+        }) {
+            SetTimer(widget, TIMER_LAYOUT_RETRY, 150, None);
+        }
         sync_animation_timers();
         return;
     };
+    let _ = KillTimer(widget, TIMER_LAYOUT_RETRY);
+    edit(|s| s.layout_retries = 0);
     let x = choose_x(&gaps, scale(WIDGET_W, dpi), read(|s| s.preferred_x));
+    if read(|s| s.available) && x.is_none() {
+        diagnose::log("taskbar visibility hidden: no_safe_gap");
+    }
+    if !read(|s| s.available) && x.is_some() {
+        diagnose::log("taskbar visibility shown: verified_gap");
+    }
     edit(|s| {
         s.dpi = dpi;
         s.taskbar = bar;
@@ -391,26 +528,7 @@ unsafe fn position() {
             );
             round_window(widget, scale(WIDGET_W, dpi), scale(40, dpi), scale(40, dpi));
         } else {
-            // Explorer can raise its own topmost taskbar above our unchanged window.
-            // Restore the order only when the taskbar covers the widget, without
-            // activating it, repainting continuously, or raising over other apps.
-            let covering = WindowFromPoint(POINT {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            });
-            if let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-                if covering == taskbar || GetAncestor(covering, GA_ROOT) == taskbar {
-                    let _ = SetWindowPos(
-                        widget,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
+            maintain_visibility();
         }
     } else {
         let _ = ShowWindow(widget, SW_HIDE);
@@ -2026,8 +2144,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             sync_animation_timers();
             return LRESULT(0);
         }
+        TASKBAR_RAISED if widget => {
+            maintain_visibility();
+            return LRESULT(0);
+        }
+        WM_TIMER if widget && wp.0 == TIMER_VISIBILITY => {
+            maintain_visibility();
+            return LRESULT(0);
+        }
+        WM_TIMER if widget && wp.0 == TIMER_LAYOUT_RETRY => {
+            let _ = KillTimer(hwnd, TIMER_LAYOUT_RETRY);
+            if !read(|s| s.menu_open) {
+                position();
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if widget && wp.0 == TIMER_LAYOUT => {
             if !read(|s| s.menu_open) {
+                edit(|s| s.layout_retries = 0);
                 position();
             }
             diagnose::log(read(|s| {
@@ -2237,6 +2371,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_DESTROY if widget => {
+            EVENT_WIDGET.store(0, Ordering::Relaxed);
             for timer in [
                 TIMER_ANIMATION,
                 TIMER_LAYOUT,
@@ -2244,6 +2379,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 TIMER_WORK_WAKE,
                 TIMER_SINGLE_CLICK,
                 TIMER_DATA,
+                TIMER_VISIBILITY,
+                TIMER_LAYOUT_RETRY,
             ] {
                 let _ = KillTimer(hwnd, timer);
             }
@@ -2412,6 +2549,7 @@ pub fn run(args: &[String]) {
                 available: false,
                 menu_open: false,
                 standalone_panel: args.iter().any(|a| a == "--open-panel"),
+                layout_retries: 0,
             })
         });
         tray_icon::sync(
@@ -2431,6 +2569,8 @@ pub fn run(args: &[String]) {
                 is_demo, s.dpi, s.widget_rect, s.gaps
             )
         }));
+        let taskbar_events = TaskbarEvents::start(widget);
+        SetTimer(widget, TIMER_VISIBILITY, 250, None);
         SetTimer(widget, TIMER_LAYOUT, 2000, None);
         if args.iter().any(|a| a == "--open-panel") {
             toggle_panel();
@@ -2440,6 +2580,7 @@ pub fn run(args: &[String]) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(taskbar_events);
         let _ = CloseHandle(mutex);
         CoUninitialize();
     }
@@ -2447,6 +2588,108 @@ pub fn run(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    // Real HWND regression on the interactive desktop. Uses only temporary
+    // windows owned by this test, never clicks or changes Explorer/system UI.
+    #[test]
+    #[ignore = "creates temporary topmost windows; run explicitly on an unlocked desktop"]
+    fn native_visibility_recovers_occlusion_without_focus_or_unsafe_show() {
+        use super::*;
+        struct Windows(Vec<HWND>);
+        impl Drop for Windows {
+            fn drop(&mut self) {
+                for hwnd in self.0.iter().rev() {
+                    unsafe {
+                        let _ = DestroyWindow(*hwnd);
+                    }
+                }
+            }
+        }
+        unsafe {
+            unsafe extern "system" fn test_proc(
+                hwnd: HWND,
+                msg: u32,
+                wp: WPARAM,
+                lp: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // WindowFromPoint deliberately skips STATIC text controls, so use
+            // an actual top-level application class for the occlusion fixture.
+            let class = w!("CodexVisibilityRegression");
+            let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(test_proc),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                }),
+                0
+            );
+            let foreground = GetForegroundWindow();
+            let mut owned = Windows(Vec::new());
+            for _ in 0..3 {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                    class,
+                    w!("Visibility regression"),
+                    WS_POPUP,
+                    16,
+                    16,
+                    64,
+                    48,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                owned.0.push(hwnd);
+            }
+            let [bar, widget, other] = owned.0[..] else {
+                unreachable!()
+            };
+            let rect = native::get_window_rect_safe(bar).unwrap();
+            let show = |hwnd| {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                .unwrap()
+            };
+            let top = || WindowFromPoint(POINT { x: 48, y: 40 });
+            show(widget);
+            show(bar);
+            assert_eq!(top(), bar);
+            assert!(restore_taskbar_order(widget, bar, rect));
+            assert_eq!(top(), widget);
+            assert_eq!(GetForegroundWindow(), foreground);
+            assert!(!restore_taskbar_order(widget, bar, rect)); // no repeated raise
+            show(other);
+            assert!(!restore_taskbar_order(widget, bar, rect));
+            assert_eq!(top(), other); // don't raise over menus / other apps
+            let _ = ShowWindow(other, SW_HIDE);
+            show(bar);
+            let mut moved = rect;
+            moved.top += 1;
+            assert!(!restore_taskbar_order(widget, bar, moved)); // stale geometry
+            let _ = ShowWindow(widget, SW_HIDE);
+            assert!(!restore_taskbar_order(widget, bar, rect));
+            assert!(!IsWindowVisible(widget).as_bool()); // safety-hidden stays hidden
+            assert_eq!(
+                GetWindowLongPtrW(widget, GWL_EXSTYLE) & WS_EX_APPWINDOW.0 as isize,
+                0
+            );
+            drop(owned);
+            let _ = UnregisterClassW(class, instance);
+        }
+    }
+
     #[test]
     fn narrow_quota_fill_keeps_full_height_and_fixed_left_edge() {
         for width in 0..=110 {
