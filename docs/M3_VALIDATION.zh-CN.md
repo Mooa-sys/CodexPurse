@@ -153,3 +153,20 @@ Release 构建通过。正式实例以 `--diagnose` 启动，启动日志确认 
 验证：79 项常规测试通过、4 项默认忽略；显式运行原生窗口测试（不强制显示隐藏窗口、恢复最小化）1 通过；显式运行本机 Codex 注册应用激活测试 1 通过，返回 `registered_activation_accepted=true; input_ready=unverified`。此为真实系统激活入口实测，不是页面点击/输入通过的证据。原先隐藏 HWND 显示测试已改为禁止显示的回归；实际输入恢复仍需用户现场确认。
 
 现场验收补充：修复提交 `1fe2287` 构建并重启胶囊后，用户按“切到其他应用 → 双击胶囊唤起 Codex → 点击按钮和聚焦输入框”复测，明确反馈“能正常点击和输入了”。本机此次后台唤起及输入恢复通过；不外推为所有窗口、安装形态和 Windows 环境均通过。
+
+## 系统菜单切换时闪烁：后续修正（2026-09-24）
+
+用户继续报告 Win 菜单、搜索、托盘展开及切换软件时闪烁或消失。诊断捕获到 `covered_by_taskbar` 在同一秒重复多次，以及 `layout_unavailable` 隐藏。前述事件恢复与 250 ms 兜底没有解决现场问题，本节取代它作为当前实现说明。
+
+- 删除前台/重排钩子及可见性置顶轮询。胶囊使用任务栏的分层子窗口（WS_CHILD + WS_EX_LAYERED，alpha=255），以独立合成表面保持现有 GDI 绘制；只在首次显示或位置变化时定位，保持 NOACTIVATE。详情仍独立，无 APPWINDOW。创建胶囊时匹配任务栏的窗口 DPI 上下文，避免跨进程 SetParent 重置本进程 DPI。
+- PE manifest 明确 Windows 10/11 兼容性，以启用分层子窗口；维持 asInvoker、uiAccess=false，不要求管理员、不改变权限策略。
+- 所有 UIA 布局扫描移至无窗口的 MTA 后台线程，以容量 1 的队列传递几何快照；窗口线程不等待扫描。超过 2 秒的扫描结果丢弃，超过 5 秒未收到结果时在下次布局节拍降级；暂时失败有界重试，不能无限使用旧空位覆盖系统入口。
+- 隐藏控制窗口持有计时器、托盘和退出入口。任务栏窗口替换后重新关联，收到 TaskbarCreated 重建托盘；`--exit`、设置退出和激活回传均走控制窗口。
+
+试运行失败也保留为证据：非分层的 GDI 子窗口版本未通过用户可见性验收，且最初仍在 UI 线程扫描 UIA 时，Windows 记录 `AppHangXProcB1`（explorer.exe 等待 codex-usage.exe），随后 Explorer 重启。该版本已停止；“WS_VISIBLE=true / 正在绘制”不能替代屏幕可见性证据。尝试的 owned popup 方案在系统操作后失去归属且重新设置返回错误 87，30 秒现场测试失败，已撤掉，不作为最终方案。
+
+依据：[Microsoft UIA 线程要求](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)、[分层子窗口及 manifest 要求](https://learn.microsoft.com/en-us/windows/win32/winmsg/using-windows#using-layered-windows)。这些是实现依据，不等于本机交互验收。
+
+最终版本验证：79 项常规测试通过、0 失败、5 项默认忽略；显式原生 `native_widget_follows_taskbar_without_topmost_fighting` 通过（临时窗口层级、其他窗口覆盖、父窗口销毁而控制窗口存活）；Release 构建通过。独立 Demo 的真实任务栏 30 秒观察通过后，退出 Demo，再启动正式模式；`live_taskbar_widget_remains_responsive` 正式模式通过，连续每 500 ms 核对胶囊可见性、中心命中自身、控制窗口 WM_NULL 响应和任务栏句柄未替换。17:06 后检查未见新的 Explorer/组件故障事件，Explorer 进程保持 16:52:30 启动的同一实例。
+
+这些是短时真实窗口检查，不是全场景屏幕录像或长期稳定性结论。最终分层版本的 Win 菜单/搜索/托盘/软件切换、单击详情和双击唤起仍待用户现场反馈；多 DPI、自动隐藏、拥挤任务栏、睡眠、全屏及受控 Explorer 重启仍未完成完整验收。此前两次“看不见”反馈对应已撤掉的非分层/owner 试运行版本，不能记为最终版本通过。
