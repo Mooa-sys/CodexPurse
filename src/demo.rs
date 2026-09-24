@@ -144,6 +144,7 @@ struct State {
     frame_timer: bool,
     wake_timer: bool,
     paint_counts: [u64; 2],
+    widget_surface_ok: Option<bool>,
     focus: usize,
     notice: String,
     available: bool,
@@ -445,9 +446,9 @@ unsafe fn create_taskbar_widget(is_demo: bool) -> windows::core::Result<HWND> {
     if let Some(previous) = previous {
         SetThreadDpiAwarenessContext(previous);
     }
-    if let Ok(widget) = created.as_ref() {
-        let _ = SetLayeredWindowAttributes(*widget, COLORREF(0), 255, LWA_ALPHA);
-    }
+    // The capsule submits its complete GDI back buffer with UpdateLayeredWindow.
+    // Do not call SetLayeredWindowAttributes here: it disables that submission
+    // path until WS_EX_LAYERED is cleared and set again.
     created
 }
 
@@ -536,7 +537,10 @@ unsafe fn position_inner() {
         let Ok(recreated) = create_taskbar_widget(read(|s| s.runtime.is_none())) else {
             return;
         };
-        edit(|s| s.widget = recreated);
+        edit(|s| {
+            s.widget = recreated;
+            s.widget_surface_ok = None;
+        });
         recreated
     };
     let attached = GetParent(widget).ok() == Some(taskbar);
@@ -2193,11 +2197,46 @@ unsafe fn paint(hwnd: HWND) {
             paint_panel(&c, s);
         }
     });
-    let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    if read(|s| hwnd == s.widget) {
+        let result = present_widget_surface(
+            hwnd,
+            mem,
+            SIZE {
+                cx: rc.right,
+                cy: rc.bottom,
+            },
+        );
+        let ok = result.is_ok();
+        if read(|s| s.widget_surface_ok != Some(ok)) {
+            diagnose::log(format!(
+                "capsule surface submitted={} error={:?}",
+                ok,
+                result.err().map(|e| e.code())
+            ));
+            edit(|s| s.widget_surface_ok = Some(ok));
+        }
+    } else {
+        let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    }
     SelectObject(mem, old);
     let _ = DeleteObject(bmp);
     let _ = DeleteDC(mem);
     let _ = EndPaint(hwnd, &ps);
+}
+unsafe fn present_widget_surface(hwnd: HWND, source: HDC, size: SIZE) -> windows::core::Result<()> {
+    // Publish actual pixels to the compositor instead of relying on child-HWND
+    // WM_PAINT redirection. Window region retains the existing rounded outline.
+    UpdateLayeredWindow(
+        hwnd,
+        None,
+        None,
+        Some(&size),
+        source,
+        Some(&POINT::default()),
+        COLORREF(0),
+        None,
+        ULW_OPAQUE,
+    )
 }
 unsafe fn panel_action(action: usize) {
     if read(|s| s.settings) {
@@ -2764,6 +2803,7 @@ pub fn run(args: &[String]) {
                 frame_timer: false,
                 wake_timer: false,
                 paint_counts: [0, 0],
+                widget_surface_ok: None,
                 focus: 0,
                 notice: String::new(),
                 available: false,
@@ -2885,6 +2925,33 @@ mod tests {
             };
             move_taskbar_widget(widget, rect, true);
             assert_eq!(native::get_window_rect_safe(widget), Some(rect));
+            let ex_style = GetWindowLongPtrW(widget, GWL_EXSTYLE);
+            SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
+            let screen = GetDC(None);
+            let surface = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 80, 32);
+            let previous_bitmap = SelectObject(surface, bitmap);
+            let brush = CreateSolidBrush(rgb(0x336699));
+            FillRect(
+                surface,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: 80,
+                    bottom: 32,
+                },
+                brush,
+            );
+            let _ = DeleteObject(brush);
+            let size = SIZE { cx: 80, cy: 32 };
+            present_widget_surface(widget, surface, size).unwrap();
+            // Mixing the former attributes-based redirection with explicit
+            // submission is rejected by Windows; the capsule must use one path.
+            SetLayeredWindowAttributes(widget, COLORREF(0), 255, LWA_ALPHA).unwrap();
+            assert!(present_widget_surface(widget, surface, size).is_err());
+            SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style);
+            SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
+            present_widget_surface(widget, surface, size).unwrap();
             for _ in 0..10 {
                 SetWindowPos(
                     bar,
@@ -2896,8 +2963,13 @@ mod tests {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
                 .unwrap();
+                present_widget_surface(widget, surface, size).unwrap();
                 assert_eq!(WindowFromPoint(POINT { x: 48, y: 48 }), widget);
             }
+            SelectObject(surface, previous_bitmap);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(surface);
+            ReleaseDC(None, screen);
             // Other top-level surfaces can naturally cover the entire taskbar
             // group; the widget never raises itself over them.
             SetWindowPos(
