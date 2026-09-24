@@ -37,6 +37,9 @@ pub struct Task {
     pub title: Option<String>,
     pub status: Status,
     pub at: SystemTime,
+    /// First observed event time for this turn; never advanced by later activity.
+    /// When the start was missed, the first observed terminal is the best available anchor.
+    pub round_at: SystemTime,
     thread: String,
     stamp: String,
     tainted: bool,
@@ -211,6 +214,7 @@ impl Reducer {
             stamp: String::new(),
             tainted: false,
             at: SystemTime::now(),
+            round_at: at,
             touched: now,
         });
         if stamp < task.stamp || (kind == "task_started" && task.status == Status::Completed) {
@@ -596,7 +600,7 @@ mod tests {
         assert!(tasks[0].title.is_none());
     }
     #[test]
-    fn selected_task_is_pinned_and_view_only_acknowledges_results() {
+    fn newest_turn_replaces_old_unread_results_and_never_returns_to_history() {
         use crate::production::{view, Selection};
         let mut r = Reducer::default();
         let now = Instant::now();
@@ -604,46 +608,47 @@ mod tests {
         let quota = crate::models::CodexSnapshot::default();
         r.feed(&event("task_started", "first", 1), &thread, now);
         let mut selection = Selection::new();
-        let v = view(
-            &quota,
-            &r.snapshot(now, Health::Reading),
-            &mut selection,
-            false,
-        );
+        let v = view(&quota, &r.snapshot(now, Health::Reading), &mut selection);
         let first = v.task.unwrap().key;
         selection.acknowledge(&r.snapshot(now, Health::Reading).tasks);
-        assert!(
-            !view(
-                &quota,
-                &r.snapshot(now, Health::Reading),
-                &mut selection,
-                true
-            )
-            .seen
-        );
+        assert!(!view(&quota, &r.snapshot(now, Health::Reading), &mut selection,).seen);
         r.feed(&event("task_started", "second", 2), &thread, now);
-        r.feed(&event("task_complete", "second", 3), &thread, now);
+        // An old turn completing later must not steal the new turn's display.
+        r.feed(&event("task_complete", "first", 3), &thread, now);
         let snapshot = r.snapshot(now, Health::Reading);
-        assert_eq!(
-            view(&quota, &snapshot, &mut selection, true)
-                .task
-                .unwrap()
-                .key,
-            first
-        );
-        let v = view(&quota, &snapshot, &mut selection, false);
+        let v = view(&quota, &snapshot, &mut selection);
+        assert_eq!(v.scene, 0);
+        let second = v.task.unwrap().key;
+        assert_ne!(second, first);
+        selection.acknowledge(&snapshot.tasks);
+        assert!(!view(&quota, &snapshot, &mut selection).seen);
+        r.feed(&event("task_complete", "second", 4), &thread, now);
+        let snapshot = r.snapshot(now, Health::Reading);
+        let v = view(&quota, &snapshot, &mut selection);
         assert_eq!(v.scene, 3);
         assert!(!v.seen);
-        assert_ne!(v.task.unwrap().key, first);
+        assert_eq!(v.task.unwrap().key, second);
         selection.acknowledge(&snapshot.tasks);
-        assert!(view(&quota, &snapshot, &mut selection, true).seen);
+        assert!(view(&quota, &snapshot, &mut selection).seen);
         assert_eq!(
-            view(&quota, &snapshot, &mut selection, false)
-                .task
-                .unwrap()
-                .key,
-            first
+            view(&quota, &snapshot, &mut selection).task.unwrap().key,
+            second
         );
+        // Cross-thread selection follows source time, not scan/insertion order.
+        let other = digest("other-desktop-thread");
+        r.feed(&event("task_started", "third", 6), &other, now);
+        r.feed(&event("task_started", "late-old", 5), &thread, now);
+        let v = view(&quota, &r.snapshot(now, Health::Reading), &mut selection);
+        let newest = v.task.unwrap();
+        assert_eq!(newest.thread, other);
+        assert_eq!(
+            newest.round_at,
+            event_time(&stamp("2026-09-24T10:00:06.000Z").unwrap()).unwrap()
+        );
+        let quiet = r.snapshot(now + QUIET, Health::Quiet);
+        let v = view(&quota, &quiet, &mut selection);
+        assert_eq!(v.scene, 8);
+        assert_eq!(v.task.unwrap().key, newest.key);
     }
     #[test]
     fn cursor_baseline_partial_restart_corruption_and_truncation() {

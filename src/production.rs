@@ -29,7 +29,6 @@ pub struct View {
     pub scene: usize,
     pub seen: bool,
     pub task: Option<Task>,
-    pub task_count: usize,
     pub generation: u64,
 }
 impl View {
@@ -52,14 +51,6 @@ fn time_label(time: Option<SystemTime>) -> String {
         })
         .unwrap_or_else(|| "未知".into())
 }
-fn priority(task: &Task, seen: &HashSet<String>) -> u8 {
-    match task.status {
-        Status::Completed if !seen.contains(&task.key) => 3,
-        Status::Started => 2,
-        Status::Unknown => 1,
-        _ => 0,
-    }
-}
 pub struct Selection {
     pub key: Option<String>,
     seen: HashSet<String>,
@@ -78,30 +69,15 @@ impl Selection {
             }
         }
     }
-    fn choose(&mut self, tasks: &[Task], pinned: bool) -> Option<Task> {
+    fn choose(&mut self, tasks: &[Task]) -> Option<Task> {
         self.seen.retain(|key| tasks.iter().any(|t| &t.key == key));
-        let current = tasks.iter().find(|t| Some(&t.key) == self.key.as_ref());
-        let best = tasks.iter().max_by_key(|t| (priority(t, &self.seen), t.at));
-        let selected = match (current, best) {
-            (Some(c), Some(b)) if pinned || priority(c, &self.seen) == priority(b, &self.seen) => {
-                Some(c)
-            }
-            (_, best) => best,
-        }
-        .cloned();
+        // Completion/activity on an older turn must not replace the newest turn.
+        let selected = tasks
+            .iter()
+            .max_by(|a, b| a.round_at.cmp(&b.round_at).then_with(|| a.key.cmp(&b.key)))
+            .cloned();
         self.key = selected.as_ref().map(|t| t.key.clone());
         selected
-    }
-    fn next(&mut self, tasks: &[Task]) {
-        if tasks.is_empty() {
-            return;
-        }
-        let index = tasks
-            .iter()
-            .position(|t| Some(&t.key) == self.key.as_ref())
-            .map_or(0, |i| (i + 1) % tasks.len());
-        self.key = Some(tasks[index].key.clone());
-        self.acknowledge(tasks);
     }
 }
 
@@ -109,7 +85,6 @@ pub fn view(
     quota: &CodexSnapshot,
     events: &task_events::Snapshot,
     selection: &mut Selection,
-    pinned: bool,
 ) -> View {
     let visible = if quota.status == QuotaStatus::SignedOut {
         None
@@ -161,7 +136,7 @@ pub fn view(
         Health::Invalid => "事件：记录异常 · 请重启观察器",
     }
     .into();
-    let task = selection.choose(&events.tasks, pinned);
+    let task = selection.choose(&events.tasks);
     let seen = task
         .as_ref()
         .is_some_and(|t| selection.seen.contains(&t.key));
@@ -178,7 +153,6 @@ pub fn view(
         scene,
         seen,
         task,
-        task_count: events.tasks.len(),
         generation: quota.generation,
     }
 }
@@ -188,7 +162,6 @@ pub fn initial_view() -> View {
         &CodexSnapshot::default(),
         &task_events::Snapshot::default(),
         &mut Selection::new(),
-        false,
     )
 }
 
@@ -221,19 +194,14 @@ impl Runtime {
             selection: Selection::new(),
         }
     }
-    pub fn snapshot(&mut self, pinned: bool) -> Option<View> {
+    pub fn snapshot(&mut self) -> Option<View> {
         let quota = self.quota.try_lock().ok()?;
         let events = self.events.try_lock().ok()?;
-        Some(view(&quota, &events, &mut self.selection, pinned))
+        Some(view(&quota, &events, &mut self.selection))
     }
     pub fn acknowledge(&mut self) {
         if let Ok(events) = self.events.try_lock() {
             self.selection.acknowledge(&events.tasks);
-        }
-    }
-    pub fn next(&mut self) {
-        if let Ok(events) = self.events.try_lock() {
-            self.selection.next(&events.tasks);
         }
     }
     pub fn refresh(&self) {
@@ -273,7 +241,7 @@ mod tests {
                 }),
                 SystemTime::now(),
             );
-            let v = view(&q, &events, &mut selection, false);
+            let v = view(&q, &events, &mut selection);
             assert_eq!(v.rows[0].pro_unlimited_copy, plan == Some("pro"));
             assert!(!v.rows[1].pro_unlimited_copy);
             assert_eq!(v.rows[0].remaining, None);
@@ -283,19 +251,19 @@ mod tests {
         // Even if a future response includes 5h data, the requested copy rule
         // must not overwrite it or feed a fictional percentage to the capsule.
         q.usage.as_mut().unwrap().session.used_percent = Some(42.);
-        assert_eq!(view(&q, &events, &mut selection, false).selected_window, 1);
+        assert_eq!(view(&q, &events, &mut selection).selected_window, 1);
         assert_eq!(q.usage.as_ref().unwrap().session.used_percent, Some(42.));
         q.apply(
             q.generation,
             Err(crate::poller::PollError::NetworkUnavailable),
             SystemTime::now(),
         );
-        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
         q.observe_identity(Some("fixture-other-account".into()));
-        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
         assert!(q.usage.is_none());
         q.observe_identity(None);
-        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
     }
     #[test]
     fn weekly_only_zero_and_missing_are_not_fabricated() {
@@ -311,18 +279,18 @@ mod tests {
         });
         let mut selection = Selection::new();
         let events = task_events::Snapshot::default();
-        let v = view(&q, &events, &mut selection, false);
+        let v = view(&q, &events, &mut selection);
         assert_eq!(v.selected_window, 1);
         assert_eq!(v.current_remaining(), Some(0.));
         assert_eq!(v.rows[0].remaining, None);
         assert_eq!(v.scene, 5);
         assert!(v.task.is_none());
         q.status = QuotaStatus::Stale;
-        let v = view(&q, &events, &mut selection, false);
+        let v = view(&q, &events, &mut selection);
         assert_eq!(v.current_remaining(), None);
         assert_eq!(v.rows[1].remaining, Some(0.));
         q.status = QuotaStatus::SignedOut;
-        assert!(view(&q, &events, &mut selection, false)
+        assert!(view(&q, &events, &mut selection)
             .rows
             .iter()
             .all(|r| r.remaining.is_none()));
@@ -348,13 +316,13 @@ mod tests {
             tasks: vec![],
             health: Health::Unavailable,
         };
-        let v = view(&q, &events, &mut selection, false);
+        let v = view(&q, &events, &mut selection);
         assert_eq!(v.current_remaining(), Some(100.));
         assert!(v.event_status.contains("失联"));
         assert!(v.quota_status.contains("已更新"));
         let previous = v.generation;
         q.observe_identity(Some("fixture-account-b".into()));
-        let v = view(&q, &events, &mut selection, false);
+        let v = view(&q, &events, &mut selection);
         assert_ne!(previous, v.generation);
         assert_eq!(v.current_remaining(), None);
         assert!(v.rows.iter().all(|r| r.remaining.is_none()));

@@ -1655,7 +1655,7 @@ unsafe fn update_live() {
         let Some(runtime) = &mut s.runtime else {
             return false;
         };
-        let Some(view) = runtime.snapshot(s.open && !s.settings) else {
+        let Some(view) = runtime.snapshot() else {
             return false;
         };
         let old = s.live.as_ref();
@@ -1701,7 +1701,6 @@ unsafe fn update_live() {
                     || v.event_status != view.event_status
                     || v.seen != view.seen
                     || v.current_remaining() != remaining
-                    || v.task_count != view.task_count
             });
         s.live = Some(view);
         changed
@@ -1800,8 +1799,6 @@ unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
     c.fill(20, 287, 360, 1, c.border);
     let heading = if !s.notice.is_empty() {
         s.notice.clone()
-    } else if v.task_count > 1 {
-        format!("当前任务 · {} 轮（点击切换）", v.task_count)
     } else {
         "当前任务".into()
     };
@@ -2490,17 +2487,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 } else {
                     None
                 }
-            } else if read(|s| s.runtime.is_some())
-                && (20..380).contains(&x)
-                && (304..370).contains(&y)
-            {
-                edit(|s| {
-                    if let Some(runtime) = &mut s.runtime {
-                        runtime.next();
-                    }
-                });
-                update_live();
-                None
             } else if (20..380).contains(&x) && (378..414).contains(&y) {
                 Some(0)
             } else {
