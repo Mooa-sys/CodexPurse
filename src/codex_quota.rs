@@ -204,6 +204,7 @@ mod tests {
                     }
                 }
                 Ok(UsageData {
+                    codex_plan_type: None,
                     session: UsageSection {
                         used_percent: Some(if index == 0 { 10. } else { 80. }),
                         resets_at: None,

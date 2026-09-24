@@ -15,6 +15,8 @@ impl UsageSection {
 
 #[derive(Clone, Debug, Default)]
 pub struct UsageData {
+    /// Plan reported by the Codex usage source; cleared with account data.
+    pub codex_plan_type: Option<String>,
     pub session: UsageSection,
     pub weekly: UsageSection,
 }
@@ -169,6 +171,7 @@ mod tests {
 
     fn data(used: f64) -> UsageData {
         UsageData {
+            codex_plan_type: None,
             session: UsageSection {
                 used_percent: Some(used),
                 resets_at: None,

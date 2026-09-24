@@ -1595,12 +1595,15 @@ unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
             14,
             c.fg,
         );
-        let value = if index == v.selected_window && !row.stale {
+        let value = if row.pro_unlimited_copy {
+            None
+        } else if index == v.selected_window && !row.stale {
             row.remaining.map(|_| s.quota_value.value())
         } else {
             row.remaining
         };
         let text = match value {
+            _ if row.pro_unlimited_copy => "尊贵的Pro没有限制".into(),
             Some(p) if row.stale => format!("上次 {p:.0}%"),
             Some(p) => format!("剩余 {p:.0}%"),
             None => "未提供".into(),
@@ -1610,13 +1613,25 @@ unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
         } else {
             quota_color(value.unwrap(), c.dark)
         };
-        c.text(&text, 164, y, 216, 38, 26, color, 500, DT_RIGHT);
+        c.text(
+            &text,
+            164,
+            y,
+            216,
+            38,
+            if row.pro_unlimited_copy { 17 } else { 26 },
+            color,
+            500,
+            DT_RIGHT,
+        );
         c.fill(20, y + 48, 360, 4, c.border);
         if let Some(p) = value {
             c.fill(20, y + 48, (360. * p / 100.).round() as i32, 4, color);
         }
         c.label(
-            if value.is_some() {
+            if row.pro_unlimited_copy {
+                ""
+            } else if value.is_some() {
                 &row.reset
             } else {
                 "该窗口暂无有效额度"

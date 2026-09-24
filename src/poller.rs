@@ -92,6 +92,7 @@ pub(crate) struct CodexTokenData {
 
 #[derive(Deserialize)]
 struct CodexUsageResponse {
+    plan_type: Option<serde_json::Value>,
     rate_limit: Option<Option<Box<CodexRateLimitDetails>>>,
 }
 
@@ -828,7 +829,15 @@ fn parse_codex_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
 
 fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
     let details = *response.rate_limit.flatten()?;
-    let mut data = UsageData::default();
+    let mut data = UsageData {
+        codex_plan_type: response
+            .plan_type
+            .as_ref()
+            .and_then(|p| p.as_str())
+            .filter(|p| p.len() <= 64)
+            .map(|p| p.trim().to_ascii_lowercase()),
+        ..UsageData::default()
+    };
     for window in [
         details.primary_window.flatten(),
         details.secondary_window.flatten(),
@@ -937,7 +946,11 @@ fn fetch_antigravity_usage_from_endpoint(
     let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
     let weekly = UsageSection::default();
 
-    Ok(UsageData { session, weekly })
+    Ok(UsageData {
+        codex_plan_type: None,
+        session,
+        weekly,
+    })
 }
 
 fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
@@ -1681,6 +1694,33 @@ pub fn app_is_past_reset(data: &AppUsageData) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_plan_is_explicit_and_does_not_invent_quota() {
+        for (plan, expected) in [
+            (serde_json::json!("pro"), Some("pro")),
+            (serde_json::json!("plus"), Some("plus")),
+            (serde_json::json!(" Pro "), Some("pro")),
+            (serde_json::Value::Null, None),
+            (serde_json::json!(123), None),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "plan_type": plan,
+                "rate_limit": {"primary_window": {"used_percent": 10,
+                    "limit_window_seconds": 604800}}
+            }))
+            .unwrap();
+            let usage = super::parse_codex_usage(&bytes).unwrap();
+            assert_eq!(usage.codex_plan_type.as_deref(), expected);
+            assert_eq!(usage.session.used_percent, None);
+            assert_eq!(usage.weekly.used_percent, Some(10.));
+        }
+        assert_eq!(
+            super::parse_codex_usage(br#"{"rate_limit":{}}"#)
+                .unwrap()
+                .codex_plan_type,
+            None
+        );
+    }
     use super::*;
 
     #[test]
@@ -1821,6 +1861,7 @@ mod tests {
 
     fn usage_with_session_percent(percentage: f64) -> UsageData {
         UsageData {
+            codex_plan_type: None,
             session: UsageSection {
                 used_percent: Some(percentage),
                 resets_at: None,

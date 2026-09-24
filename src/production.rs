@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaRow {
+    /// User-requested temporary copy rule, not a server unlimited entitlement.
+    pub pro_unlimited_copy: bool,
     pub remaining: Option<f64>,
     pub reset: String,
     pub stale: bool,
@@ -117,6 +119,10 @@ pub fn view(
     let row = |weekly: bool| {
         let section = visible.map(|u| if weekly { &u.weekly } else { &u.session });
         QuotaRow {
+            pro_unlimited_copy: !weekly
+                && quota
+                    .fresh_usage()
+                    .is_some_and(|u| u.codex_plan_type.as_deref() == Some("pro")),
             remaining: section.and_then(|s| s.remaining_percent()),
             stale: quota.status == QuotaStatus::Stale,
             reset: section
@@ -126,7 +132,9 @@ pub fn view(
         }
     };
     let rows = [row(false), row(true)];
-    let selected_window = usize::from(rows[0].remaining.is_none() && rows[1].remaining.is_some());
+    let selected_window = usize::from(
+        rows[0].pro_unlimited_copy || (rows[0].remaining.is_none() && rows[1].remaining.is_some()),
+    );
     let status = match quota.status {
         QuotaStatus::Loading => "额度：获取中",
         QuotaStatus::Ready => "额度：已更新",
@@ -244,10 +252,57 @@ mod tests {
     use super::*;
     use crate::models::{UsageData, UsageSection};
     #[test]
+    fn temporary_pro_copy_requires_fresh_plan_and_clears_on_account_change() {
+        let mut q = CodexSnapshot::default();
+        q.observe_identity(Some("fixture-pro-account".into()));
+        let events = task_events::Snapshot {
+            tasks: vec![],
+            health: Health::Reading,
+        };
+        let mut selection = Selection::new();
+        for plan in [None, Some("plus"), Some("pro"), Some("unknown")] {
+            q.apply(
+                q.generation,
+                Ok(UsageData {
+                    codex_plan_type: plan.map(str::to_owned),
+                    weekly: UsageSection {
+                        used_percent: Some(10.),
+                        resets_at: None,
+                    },
+                    ..Default::default()
+                }),
+                SystemTime::now(),
+            );
+            let v = view(&q, &events, &mut selection, false);
+            assert_eq!(v.rows[0].pro_unlimited_copy, plan == Some("pro"));
+            assert!(!v.rows[1].pro_unlimited_copy);
+            assert_eq!(v.rows[0].remaining, None);
+            assert_eq!(v.current_remaining(), Some(90.));
+        }
+        q.usage.as_mut().unwrap().codex_plan_type = Some("pro".into());
+        // Even if a future response includes 5h data, the requested copy rule
+        // must not overwrite it or feed a fictional percentage to the capsule.
+        q.usage.as_mut().unwrap().session.used_percent = Some(42.);
+        assert_eq!(view(&q, &events, &mut selection, false).selected_window, 1);
+        assert_eq!(q.usage.as_ref().unwrap().session.used_percent, Some(42.));
+        q.apply(
+            q.generation,
+            Err(crate::poller::PollError::NetworkUnavailable),
+            SystemTime::now(),
+        );
+        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+        q.observe_identity(Some("fixture-other-account".into()));
+        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+        assert!(q.usage.is_none());
+        q.observe_identity(None);
+        assert!(!view(&q, &events, &mut selection, false).rows[0].pro_unlimited_copy);
+    }
+    #[test]
     fn weekly_only_zero_and_missing_are_not_fabricated() {
         let mut q = CodexSnapshot::default();
         q.status = QuotaStatus::Ready;
         q.usage = Some(UsageData {
+            codex_plan_type: None,
             session: UsageSection::default(),
             weekly: UsageSection {
                 used_percent: Some(100.),
@@ -279,6 +334,7 @@ mod tests {
         q.apply(
             q.generation,
             Ok(UsageData {
+                codex_plan_type: None,
                 session: UsageSection {
                     used_percent: Some(0.),
                     resets_at: None,

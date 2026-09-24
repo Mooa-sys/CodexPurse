@@ -35,3 +35,5 @@ M1 实现与实测边界见 [验证记录](docs/M1_VALIDATION.zh-CN.md)。联网
 M2 来源/支持边界见 [状态矩阵](docs/M2_STATUS_MATRIX.zh-CN.md)。验证工具为 Python 标准库：`python -B -m unittest discover -s tests -p test_status_probe.py -v`。合成回放不算桌面接入证据；历史事件不触发新通知；不支持的等待/终态保持未知。
 
 M3 实现/验收见 [整合记录](docs/M3_VALIDATION.zh-CN.md)：`production.rs` 真实视图、`task_events.rs` 只读事件、`demo.rs` 共享呈现。任何展开路径都不新增任务栏图标。`--exit` / `--demo --exit` 分别退出。设置入口不清除未查看的结果提醒。启动后可信的明确完成可独立确认终态，不能因漏掉开始而卡在未知；启动前旧结果仍不重放。
+
+用户指定临时呈现规则（2026-09-24）：最新额度响应明确 `plan_type=pro` 时，五小时行显示“尊贵的Pro没有限制”，常驻额度选周窗口。仅改变呈现，不篡改原始额度或作为官方无限制权益依据；缺失会员字段不得猜 Pro，过期/未登录/换账号不沿用旧文案。

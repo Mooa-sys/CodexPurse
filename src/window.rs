@@ -4116,6 +4116,7 @@ mod tests {
         let mut snapshot = CodexSnapshot::default();
         snapshot.observe_identity(Some("fixture-account".into()));
         let usage = crate::models::UsageData {
+            codex_plan_type: None,
             session: crate::models::UsageSection::default(),
             weekly: crate::models::UsageSection {
                 used_percent: Some(0.),
