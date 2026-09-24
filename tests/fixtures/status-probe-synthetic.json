@@ -1,0 +1,36 @@
+{
+  "evidence": "synthetic_only_not_desktop_evidence",
+  "rollout": {
+    "type": "event_msg",
+    "timestamp": "2026-09-24T00:00:01Z",
+    "payload": {
+      "type": "item_completed",
+      "thread_id": "fixture-thread",
+      "turn_id": "fixture-turn",
+      "item": {
+        "type": "CommandExecution",
+        "id": "fixture-item",
+        "exit_code": 1,
+        "command": "SENSITIVE_SENTINEL",
+        "stdout": "SENSITIVE_SENTINEL",
+        "stderr": "SENSITIVE_SENTINEL"
+      }
+    }
+  },
+  "hook": {
+    "hook_event_name": "PermissionRequest",
+    "session_id": "fixture-thread",
+    "turn_id": "fixture-turn",
+    "prompt": "SENSITIVE_SENTINEL",
+    "tool_input": {"command": "SENSITIVE_SENTINEL"}
+  },
+  "rpc": {
+    "method": "item/tool/requestUserInput",
+    "id": "fixture-request",
+    "params": {
+      "threadId": "fixture-thread",
+      "turnId": "fixture-turn",
+      "questions": [{"question": "SENSITIVE_SENTINEL"}]
+    }
+  }
+}

@@ -1,0 +1,427 @@
+{
+  "schema": 1,
+  "evidence": "actual_desktop_observation_and_separate_isolated_probe",
+  "desktop_package_version": "26.917.8451.0",
+  "current_cli_version": "0.155.0-alpha.16.3",
+  "history_captured_at": "2026-09-24T05:58:40.743452+00:00",
+  "current_session": {
+    "desktop_origin": true,
+    "matches_current_thread": true,
+    "thread": "thread-1e0f79954b060882791e",
+    "creation_cli_version": "0.155.0-alpha.9",
+    "parse_errors": 0,
+    "event_count": 105
+  },
+  "selected_history_events": [
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-d4090ced12ae63d46f3d",
+      "kind": "started",
+      "timestamp": "2026-09-24T04:22:04.536000+00:00",
+      "event": "0e847b45918c5f9ea312bf1f"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-d4090ced12ae63d46f3d",
+      "kind": "item_completed",
+      "timestamp": "2026-09-24T04:22:53.356000+00:00",
+      "item_kind": "CommandExecution",
+      "item": "item-f695048a9f4fd833bd68",
+      "item_status": "failed",
+      "command_failed": true,
+      "event": "7ede8435b5aba5c6ab5266fd"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-d4090ced12ae63d46f3d",
+      "kind": "completed",
+      "timestamp": "2026-09-24T04:28:35.084000+00:00",
+      "event": "85609cfea3a08258509697d3"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-b9b7a23ae56b185a5fbb",
+      "kind": "started",
+      "timestamp": "2026-09-24T04:37:24.372000+00:00",
+      "event": "1d31570c4e4d28da0b8c70f6"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-b9b7a23ae56b185a5fbb",
+      "kind": "completed",
+      "timestamp": "2026-09-24T04:39:58.194000+00:00",
+      "event": "89ba7ff3a83a16103cb66047"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-dd9b713a2311f5ef1d54",
+      "kind": "started",
+      "timestamp": "2026-09-24T05:04:18.585000+00:00",
+      "event": "9bccbb3a65d09d2ae51b123d"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-dd9b713a2311f5ef1d54",
+      "kind": "item_completed",
+      "timestamp": "2026-09-24T05:09:01.912000+00:00",
+      "item_kind": "CommandExecution",
+      "item": "item-011a9ff4819eb73d0ff3",
+      "item_status": "failed",
+      "command_failed": true,
+      "event": "0665fab760d55ced86a3ab91"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-dd9b713a2311f5ef1d54",
+      "kind": "item_completed",
+      "timestamp": "2026-09-24T05:10:09.160000+00:00",
+      "item_kind": "CommandExecution",
+      "item": "item-2f507eb7961b153c999c",
+      "item_status": "failed",
+      "command_failed": true,
+      "event": "692b2f8e83cebeee9afe49d5"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-dd9b713a2311f5ef1d54",
+      "kind": "completed",
+      "timestamp": "2026-09-24T05:23:56.810000+00:00",
+      "event": "e582a68e5571f2dced22ad6b"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-44334e73c84bf1076632",
+      "kind": "started",
+      "timestamp": "2026-09-24T05:47:40.220000+00:00",
+      "event": "5a7ac2b0ab8a025c895063bb"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-44334e73c84bf1076632",
+      "kind": "completed",
+      "timestamp": "2026-09-24T05:47:56.892000+00:00",
+      "event": "7d0f8ac87ae3b63b0577aa24"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-bc85b1a9c2b9d58fcb03",
+      "kind": "started",
+      "timestamp": "2026-09-24T05:52:41.433000+00:00",
+      "event": "8e0ac6a8ae2a915c9d76ac7d"
+    },
+    {
+      "schema": 1,
+      "source": "rollout",
+      "evidence": "historical",
+      "thread": "thread-1e0f79954b060882791e",
+      "turn": "turn-bc85b1a9c2b9d58fcb03",
+      "kind": "item_completed",
+      "timestamp": "2026-09-24T05:53:45.172000+00:00",
+      "item_kind": "CommandExecution",
+      "item": "item-cef3afd959c1016ef1ba",
+      "item_status": "failed",
+      "command_failed": true,
+      "event": "1c21730c1ab3f4a654e2b5ec"
+    }
+  ],
+  "multiple_history": {
+    "captured_at": "2026-09-24T05:58:41.002700+00:00",
+    "sessions": [
+      {
+        "desktop_origin": true,
+        "matches_current_thread": false,
+        "thread": "thread-1e0f79954b060882791e",
+        "creation_cli_version": "0.155.0-alpha.9",
+        "parse_errors": 0,
+        "event_count": 105
+      },
+      {
+        "desktop_origin": true,
+        "matches_current_thread": false,
+        "thread": "thread-cd8fa24ab197ed762c1e",
+        "creation_cli_version": "0.155.0-alpha.9",
+        "parse_errors": 0,
+        "event_count": 14
+      },
+      {
+        "desktop_origin": true,
+        "matches_current_thread": false,
+        "thread": "thread-ad48031596cd9936fe15",
+        "creation_cli_version": "0.155.0-alpha.9",
+        "parse_errors": 0,
+        "event_count": 14
+      },
+      {
+        "desktop_origin": true,
+        "matches_current_thread": false,
+        "thread": "thread-25eabe2edd183c1d0f38",
+        "creation_cli_version": "0.155.0-alpha.9",
+        "parse_errors": 0,
+        "event_count": 221
+      }
+    ],
+    "event_count": 354,
+    "replay": {
+      "turns": [
+        {
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-44334e73c84bf1076632",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-b9b7a23ae56b185a5fbb",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-bc85b1a9c2b9d58fcb03",
+          "state": "unknown"
+        },
+        {
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-d4090ced12ae63d46f3d",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-dd9b713a2311f5ef1d54",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-03006413dbec8f65a4ba",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-18e5922d202389f36c66",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-23dc0ef123f60d7cdfb5",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-5783098b7be7ef53e07d",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-7d6f6fda443e9a210b04",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-7f09a94cc74024ac92e3",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-84a9c26c08a4f2dd8f7c",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-8c0615da2ac927f057cc",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-8d7874448ce34fa56c1b",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-9f3cc571b4428ef3a7eb",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-a078b5c036105bda9279",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-a95f9fbf01ed80d768f4",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-b3a57030a36d4496e32e",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-ce61318bf067068b7d11",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-eb7c9d48bb30ebdccd94",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-fc7ac1770b346a0511ed",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-fd4b75177d892f900ad3",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-fe6b17159af2b9625b9b",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-25eabe2edd183c1d0f38",
+          "turn": "turn-ff92fc813ffb3b5f7656",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-ad48031596cd9936fe15",
+          "turn": "turn-c8c123e342fe954267e8",
+          "state": "completed"
+        },
+        {
+          "thread": "thread-cd8fa24ab197ed762c1e",
+          "turn": "turn-45f289c607dbd8645190",
+          "state": "completed"
+        }
+      ],
+      "duplicates": 0,
+      "out_of_order": 0,
+      "candidate_alerts": 0
+    },
+    "simultaneous_execution_verified": false
+  },
+  "live_observations": [
+    {
+      "schema": 1,
+      "evidence": "actual_desktop_live_append",
+      "captured_at": "2026-09-24T05:59:42.719885+00:00",
+      "session": {
+        "desktop_origin": true,
+        "matches_current_thread": true,
+        "thread": "thread-1e0f79954b060882791e",
+        "creation_cli_version": "0.155.0-alpha.9"
+      },
+      "health": "readable_no_heartbeat",
+      "events": [
+        {
+          "schema": 1,
+          "source": "rollout",
+          "evidence": "live_append",
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-bc85b1a9c2b9d58fcb03",
+          "kind": "item_completed",
+          "timestamp": "2026-09-24T05:59:07.764000+00:00",
+          "item_kind": "CommandExecution",
+          "item": "item-797865bbf125dbc12d14",
+          "item_status": "completed",
+          "command_failed": false,
+          "event": "7337337e58936c922f5a5349"
+        }
+      ],
+      "history_replayed": false
+    },
+    {
+      "schema": 1,
+      "evidence": "actual_desktop_live_append",
+      "captured_at": "2026-09-24T06:04:18.831812+00:00",
+      "session": {
+        "desktop_origin": true,
+        "matches_current_thread": true,
+        "thread": "thread-1e0f79954b060882791e",
+        "creation_cli_version": "0.155.0-alpha.9"
+      },
+      "health": "readable_no_heartbeat",
+      "events": [
+        {
+          "schema": 1,
+          "source": "rollout",
+          "evidence": "live_append",
+          "thread": "thread-1e0f79954b060882791e",
+          "turn": "turn-bc85b1a9c2b9d58fcb03",
+          "kind": "item_completed",
+          "timestamp": "2026-09-24T06:04:17.010000+00:00",
+          "item_kind": "AgentMessage",
+          "item": "item-c5aa697d8fdaa2c9e82b",
+          "event": "1aaa034879c6f63941006ee9"
+        }
+      ],
+      "history_replayed": false
+    }
+  ],
+  "restart_overlap_count": 0,
+  "existing_daemon_probe": {
+    "operation": "daemon version",
+    "connected": false,
+    "windows_error": 10050,
+    "existing_server_started_or_reconfigured": false
+  },
+  "isolated_rpc": {
+    "schema": 1,
+    "evidence": "isolated_app_server_only",
+    "captured_at": "2026-09-24T05:58:41.187378+00:00",
+    "observes_existing_desktop": false,
+    "turn_started": false,
+    "credentials_copied": false,
+    "initialized": true,
+    "loaded_list_ok": true,
+    "loaded_count": 0,
+    "account_read_ok": true,
+    "has_account": false
+  },
+  "hooks": {
+    "isolated_configuration_prepared": true,
+    "desktop_invocation_verified": false,
+    "trust_written": false
+  },
+  "limitations": [
+    "Historical start/completion pairs are not live end-to-end notification proof.",
+    "Live append observations contain item completion only.",
+    "No approval, question, terminal failure or interruption desktop coverage claimed."
+  ]
+}

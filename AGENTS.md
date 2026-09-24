@@ -31,3 +31,5 @@ git diff --cached --check
 - 保留固定 Demo 提交 `d24816a51bccef111e3777e7c11a617e83d1dbb6`，归档办法见计划第 5 节。未经验证不把 artifacts 中带 final 的旧截图当最终基线。
 
 M1 实现与实测边界见 [验证记录](docs/M1_VALIDATION.zh-CN.md)。联网诊断默认忽略；仅需要只读真实验证时执行 `cargo test --release --locked live_codex_read_only -- --ignored --nocapture`。当前 HTTP 来源为非公开兼容适配，不宣称稳定官方接口。
+
+M2 来源/支持边界见 [状态矩阵](docs/M2_STATUS_MATRIX.zh-CN.md)。验证工具为 Python 标准库：`python -B -m unittest discover -s tests -p test_status_probe.py -v`。合成回放不算桌面接入证据；历史事件不触发新通知；不支持的等待/终态保持未知。
