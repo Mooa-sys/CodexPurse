@@ -883,7 +883,14 @@ unsafe fn cycle_theme() {
 }
 unsafe fn return_to_codex() {
     unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() {
+        // Electron keeps its main window when hidden to the background. Do
+        // not discard it solely for lacking WS_VISIBLE. Exclude helper/owned
+        // windows before checking the executable identity.
+        if GetAncestor(hwnd, GA_ROOTOWNER) != hwnd
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0
+            || GetWindowTextLengthW(hwnd) == 0
+            || GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION.0 as isize == 0
+        {
             return BOOL(1);
         }
         let mut class = [0u16; 128];
@@ -903,8 +910,16 @@ unsafe fn return_to_codex() {
                 let _ = CloseHandle(process);
                 if result.is_ok() && is_codex_path(&String::from_utf16_lossy(&path[..len as usize]))
                 {
-                    *(param.0 as *mut HWND) = hwnd;
-                    return BOOL(0);
+                    let target = &mut *(param.0 as *mut HWND);
+                    // Prefer the first visible main window in z-order; retain
+                    // a hidden main window only as fallback.
+                    if IsWindowVisible(hwnd).as_bool() {
+                        *target = hwnd;
+                        return BOOL(0);
+                    }
+                    if target.is_invalid() {
+                        *target = hwnd;
+                    }
                 }
             }
         }
@@ -913,23 +928,36 @@ unsafe fn return_to_codex() {
     let mut target = HWND::default();
     let _ = EnumWindows(Some(find), LPARAM(&mut target as *mut _ as isize));
     if target != HWND::default() {
-        if IsIconic(target).as_bool() {
-            let _ = ShowWindow(target, SW_RESTORE);
-        }
-        let activated = SetForegroundWindow(target).as_bool() || GetForegroundWindow() == target;
+        let activated = reveal_codex_window(target);
         diagnose::log(format!(
             "return_to_codex foreground_matched={activated}; window_only=true"
         ));
         if activated {
             close_panel();
         } else {
+            if !read(|s| s.open) {
+                toggle_panel_with_read(false);
+            }
             edit(|s| s.notice = "无法激活 Codex，请从任务栏打开".into());
             invalidate();
         }
     } else {
+        if !read(|s| s.open) {
+            toggle_panel_with_read(false);
+        }
         edit(|s| s.notice = "未找到 Codex 窗口，请从任务栏打开".into());
         invalidate();
     }
+}
+
+unsafe fn reveal_codex_window(target: HWND) -> bool {
+    if IsIconic(target).as_bool() {
+        let _ = ShowWindow(target, SW_RESTORE);
+    } else if !IsWindowVisible(target).as_bool() {
+        let _ = ShowWindow(target, SW_SHOW);
+    }
+    let _ = SetForegroundWindow(target);
+    GetForegroundWindow() == target
 }
 
 fn is_codex_path(path: &str) -> bool {
@@ -2123,9 +2151,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
-        WM_LBUTTONDBLCLK
-            if widget && read(|s| s.click_deadline.is_some_and(|end| Instant::now() < end)) =>
-        {
+        // Windows already applies the user's configured double-click timing.
+        // A single-click preview may have opened after 250 ms; it must not
+        // suppress a subsequent OS-recognized double click.
+        WM_LBUTTONDBLCLK if widget && !read(|s| s.moved) => {
             cancel_single_click();
             edit(|s| s.drag = None);
             let _ = ReleaseCapture();
@@ -2614,6 +2643,53 @@ pub fn run(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "shows and restores a temporary native window on the interactive desktop"]
+    fn native_reveal_handles_hidden_minimized_and_background_windows() {
+        use super::*;
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        unsafe {
+            let window = Window(
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Activation regression"),
+                    WS_OVERLAPPEDWINDOW,
+                    16,
+                    16,
+                    160,
+                    80,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let hwnd = window.0;
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let activated = reveal_codex_window(hwnd);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert!(!IsIconic(hwnd).as_bool());
+            assert_eq!(activated, GetForegroundWindow() == hwnd);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            let _ = reveal_codex_window(hwnd);
+            assert!(!IsIconic(hwnd).as_bool());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            // Already displayed windows keep their geometry when raised.
+            let before = native::get_window_rect_safe(hwnd);
+            let _ = reveal_codex_window(hwnd);
+            assert_eq!(native::get_window_rect_safe(hwnd), before);
+        }
+    }
     #[test]
     fn empty_pro_reset_label_is_safe_to_paint() {
         use super::*;
