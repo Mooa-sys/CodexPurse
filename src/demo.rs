@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -19,6 +20,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, AO_NOERRORUI,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PANEL_H: i32 = 552;
@@ -34,6 +38,7 @@ const TIMER_DATA: usize = 55;
 const TIMER_VISIBILITY: usize = 56;
 const TIMER_LAYOUT_RETRY: usize = 57;
 const TASKBAR_RAISED: u32 = WM_APP + 64;
+const CODEX_ACTIVATED: u32 = WM_APP + 65;
 static EVENT_WIDGET: AtomicIsize = AtomicIsize::new(0);
 const OPEN_EXISTING: u32 = WM_APP + 63;
 const DOUBLE_CLICK_LIMIT_MS: u32 = 250;
@@ -144,6 +149,7 @@ struct State {
     available: bool,
     menu_open: bool,
     layout_retries: u8,
+    activation_pending: bool,
 }
 
 // Out-of-context callbacks only post work: never enter RefCell state or UIA
@@ -882,6 +888,9 @@ unsafe fn cycle_theme() {
     invalidate();
 }
 unsafe fn return_to_codex() {
+    if read(|s| s.activation_pending) {
+        return;
+    }
     unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> BOOL {
         // Electron keeps its main window when hidden to the background. Do
         // not discard it solely for lacking WS_VISIBLE. Exclude helper/owned
@@ -928,6 +937,32 @@ unsafe fn return_to_codex() {
     let mut target = HWND::default();
     let _ = EnumWindows(Some(find), LPARAM(&mut target as *mut _ as isize));
     if target != HWND::default() {
+        if let Some(app_id) = codex_app_id(target) {
+            // Let the registered Electron application handle its own show /
+            // focus lifecycle. Directly showing a hidden HWND can expose an
+            // inactive auxiliary window while bypassing application state.
+            close_panel();
+            edit(|s| {
+                s.activation_pending = true;
+                s.notice.clear();
+            });
+            let recipient = read(|s| s.widget.0 as isize);
+            std::thread::spawn(move || unsafe {
+                let result = activate_codex_app(&app_id);
+                diagnose::log(format!("return_to_codex method=application_contract accepted={} error={:?}; input_ready=unverified",
+                    result.is_ok(), result.as_ref().err().map(|e| e.code())));
+                // The owning window clears this value before destruction.
+                if EVENT_WIDGET.load(Ordering::Relaxed) == recipient {
+                    let _ = PostMessageW(
+                        HWND(recipient as _),
+                        CODEX_ACTIVATED,
+                        WPARAM(usize::from(result.is_ok())),
+                        LPARAM(0),
+                    );
+                }
+            });
+            return;
+        }
         let activated = reveal_codex_window(target);
         diagnose::log(format!(
             "return_to_codex foreground_matched={activated}; window_only=true"
@@ -951,13 +986,43 @@ unsafe fn return_to_codex() {
 }
 
 unsafe fn reveal_codex_window(target: HWND) -> bool {
+    // Never expose hidden Electron windows without the app's own activation.
+    if !IsWindowVisible(target).as_bool() {
+        return false;
+    }
     if IsIconic(target).as_bool() {
         let _ = ShowWindow(target, SW_RESTORE);
-    } else if !IsWindowVisible(target).as_bool() {
-        let _ = ShowWindow(target, SW_SHOW);
     }
     let _ = SetForegroundWindow(target);
     GetForegroundWindow() == target
+}
+
+unsafe fn codex_app_id(target: HWND) -> Option<Vec<u16>> {
+    let mut pid = 0;
+    GetWindowThreadProcessId(target, Some(&mut pid));
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buffer = vec![0u16; 512];
+    let mut length = buffer.len() as u32;
+    let result = GetApplicationUserModelId(process, &mut length, PWSTR(buffer.as_mut_ptr()));
+    let _ = CloseHandle(process);
+    if result != ERROR_SUCCESS || length < 2 || length as usize > buffer.len() {
+        return None;
+    }
+    buffer.truncate(length as usize);
+    let id = String::from_utf16(&buffer[..buffer.len() - 1]).ok()?;
+    (id.starts_with("OpenAI.Codex_") && id.ends_with("!App")).then_some(buffer)
+}
+
+unsafe fn activate_codex_app(app_id: &[u16]) -> windows::core::Result<u32> {
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    let result = (|| {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        let _ = CoAllowSetForegroundWindow(&manager, None);
+        manager.ActivateApplication(PCWSTR(app_id.as_ptr()), PCWSTR::null(), AO_NOERRORUI)
+    })();
+    CoUninitialize();
+    result
 }
 
 fn is_codex_path(path: &str) -> bool {
@@ -2125,6 +2190,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     let widget = read(|s| hwnd == s.widget);
     match msg {
+        CODEX_ACTIVATED if widget => {
+            edit(|s| s.activation_pending = false);
+            if wp.0 == 0 {
+                if !read(|s| s.open) {
+                    toggle_panel_with_read(false);
+                }
+                edit(|s| s.notice = "无法唤起 Codex，请从任务栏打开".into());
+                invalidate();
+            }
+            return LRESULT(0);
+        }
         OPEN_EXISTING if widget => {
             position_panel(read(|s| s.panel));
             if !read(|s| s.open) {
@@ -2605,6 +2681,7 @@ pub fn run(args: &[String]) {
                 available: false,
                 menu_open: false,
                 layout_retries: 0,
+                activation_pending: false,
             })
         });
         tray_icon::sync(
@@ -2644,8 +2721,28 @@ pub fn run(args: &[String]) {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "asks the registered running Codex app to activate; does not verify page input"]
+    fn live_codex_registered_activation() {
+        use super::*;
+        unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> BOOL {
+            if let Some(id) = codex_app_id(hwnd) {
+                *(param.0 as *mut Option<Vec<u16>>) = Some(id);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let mut id: Option<Vec<u16>> = None;
+            let _ = EnumWindows(Some(find), LPARAM(&mut id as *mut _ as isize));
+            let id = id.expect("running registered Codex app required");
+            let pid = activate_codex_app(&id).expect("Windows application activation");
+            assert_ne!(pid, 0);
+            println!("registered_activation_accepted=true; input_ready=unverified");
+        }
+    }
+    #[test]
     #[ignore = "shows and restores a temporary native window on the interactive desktop"]
-    fn native_reveal_handles_hidden_minimized_and_background_windows() {
+    fn native_restore_does_not_force_show_hidden_windows() {
         use super::*;
         struct Window(HWND);
         impl Drop for Window {
@@ -2675,6 +2772,10 @@ mod tests {
             );
             let hwnd = window.0;
             assert!(!IsWindowVisible(hwnd).as_bool());
+            let activated = reveal_codex_window(hwnd);
+            assert!(!activated);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let activated = reveal_codex_window(hwnd);
             assert!(IsWindowVisible(hwnd).as_bool());
             assert!(!IsIconic(hwnd).as_bool());

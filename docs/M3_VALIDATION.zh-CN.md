@@ -143,3 +143,11 @@ Release 构建通过。正式实例以 `--diagnose` 启动，启动日志确认 
 移除 WM_LBUTTONDBLCLK 上额外的 250 ms 截止检查，采用 Windows 按用户设置识别出的双击；单击仍保持原有短延迟展开，即使先出现详情，也不阻止随后识别出的双击唤起。
 
 验证：79 项常规测试通过、3 项默认忽略；显式执行 `native_reveal_handles_hidden_minimized_and_background_windows`，1 通过，使用临时真实 Win32 窗口验证隐藏显示、最小化恢复、已显示窗口几何不变及前台结果校验。Release 构建通过。该用例不是实际 Codex 与另一应用之间切换的完整端到端证据；真实后台/托盘隐藏、多 Codex 窗口和系统阻止前台切换场景仍待现场验收。
+
+### 后续纠正：窗口出现但页面无法操作
+
+用户反馈后台唤起后能看到界面，但不能操作。只读现场检查发现主窗口 enabled=true、active/focus 均指向 Codex、鼠标 capture=0、无菜单占用，进程仍响应；同时存在多个隐藏 Electron 顶层窗口。没有足够证据把原因认定为鼠标捕获、模态阻塞或 Codex 崩溃；上一版“前台 HWND 匹配”也不能作为页面输入恢复的证明。
+
+撤掉直接 ShowWindow 显示隐藏窗口的路径。对已核对进程身份的 Codex，从进程读取并校验 AUMID，通过 Windows `IApplicationActivationManager::ActivateApplication` 发送正常应用激活请求，让应用处理自身恢复流程；在后台线程调用，防止 UI 等待 COM，重复点击合并，退出后不回传窗口消息。失败明确提示从任务栏打开，非打包窗口仅允许恢复已显示窗口。保留系统双击识别，不结束或重新登录 Codex，不注入按键，不读取或记录页面正文。依据：[Microsoft 应用激活文档](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)。
+
+验证：79 项常规测试通过、4 项默认忽略；显式运行原生窗口测试（不强制显示隐藏窗口、恢复最小化）1 通过；显式运行本机 Codex 注册应用激活测试 1 通过，返回 `registered_activation_accepted=true; input_ready=unverified`。此为真实系统激活入口实测，不是页面点击/输入通过的证据。原先隐藏 HWND 显示测试已改为禁止显示的回归；实际输入恢复仍需用户现场确认。
