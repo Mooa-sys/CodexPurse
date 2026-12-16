@@ -163,6 +163,57 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn reconnect_refresh_recovers_without_restarting_or_switching_accounts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let (tx, rx) = mpsc::channel();
+        let control = spawn_with(
+            || Some((true, Duration::from_secs(60))),
+            move |snapshot| {
+                let _ = tx.send(snapshot);
+            },
+            || Some(poller::CodexTokenData::fixture("offline-account", None)),
+            move |_| {
+                if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Err(poller::PollError::NetworkUnavailable)
+                } else {
+                    Ok(UsageData {
+                        session: UsageSection {
+                            used_percent: Some(37.),
+                            resets_at: None,
+                        },
+                        ..Default::default()
+                    })
+                }
+            },
+            Duration::from_millis(5),
+        );
+        let failed = loop {
+            let s = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if s.status == QuotaStatus::Failed {
+                break s;
+            }
+        };
+        assert!(failed.usage.is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        control.refresh(); // Same path used by resume and explicit tray refresh.
+        let restored = loop {
+            let s = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if s.status == QuotaStatus::Ready {
+                break s;
+            }
+        };
+        control.stop();
+        assert_eq!(restored.generation, failed.generation);
+        assert_eq!(
+            restored.fresh_usage().unwrap().session.remaining_percent(),
+            Some(63.)
+        );
+        assert!(restored.error.is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
     fn bounded_backoff() {
         assert_eq!(retry_delay(1), Duration::from_secs(30));
         assert_eq!(retry_delay(2), Duration::from_secs(60));

@@ -1,12 +1,16 @@
 //! Shared native presentation. --demo selects offline fixtures; default uses real sources.
-use crate::demo_motion::{
-    glow, quota_particle, work_glow, work_opacity, work_schedule, PanelMotion, ValueMotion,
-    WorkSchedule,
+use crate::intelliq::{
+    bridge,
+    glyph::icon,
+    ink::{Canvas, Engine, Zh},
+    input::{Drag, Input, Request},
+    model::{Data, Health, Quota, Target, Task},
+    surface::{self, Palette, BAR_H, BAR_W, GAP, H, W},
 };
 use crate::{diagnose, native_interop as native, theme, tray_icon};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -25,15 +29,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const PANEL_H: i32 = 552;
-const DETAIL_H: i32 = 434;
-const WIDGET_W: i32 = 240;
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const PAD: i32 = 40;
+const WIDGET_W: i32 = BAR_W as i32;
 const DEMO_QUOTAS: [f64; 7] = [72., 40., 20., 5., 1., 0., 100.];
 const TIMER_ANIMATION: usize = 50;
 const TIMER_LAYOUT: usize = 51;
 const TIMER_DISMISS: usize = 52;
-const TIMER_WORK_WAKE: usize = 53;
-const TIMER_SINGLE_CLICK: usize = 54;
 const TIMER_DATA: usize = 55;
 const TIMER_LAYOUT_RETRY: usize = 57;
 const CODEX_ACTIVATED: u32 = WM_APP + 65;
@@ -41,20 +43,24 @@ const LAYOUT_READY: u32 = WM_APP + 66;
 static HOST_WINDOW: AtomicIsize = AtomicIsize::new(0);
 const OPEN_EXISTING: u32 = WM_APP + 63;
 const DOUBLE_CLICK_LIMIT_MS: u32 = 250;
-const SCENES: [&str; 11] = [
-    "执行中",
-    "待授权",
-    "待回答",
+const SCENES: [&str; 15] = [
+    "工作中",
+    "待确认 · 权限",
+    "待确认 · 提问",
     "本轮完成",
     "执行失败",
     "无任务",
     "连接中断",
-    "已中断",
+    "已中断（状态未知）",
     "状态未知",
     "未登录",
     "数据过期",
+    "仅周额度",
+    "Pro 账户",
+    "获取中",
+    "长标题",
 ];
-const SCENE_ARGS: [&str; 11] = [
+const SCENE_ARGS: [&str; 15] = [
     "running",
     "permission",
     "question",
@@ -66,51 +72,66 @@ const SCENE_ARGS: [&str; 11] = [
     "unknown",
     "signed-out",
     "stale",
+    "weekly",
+    "pro",
+    "loading",
+    "long-title",
 ];
 
-/// None is the separate, static quota view; result reminders end when viewed.
-fn capsule_scene(scene: usize, seen: bool) -> Option<usize> {
-    if scene == 5 || (seen && matches!(scene, 3 | 4 | 7)) {
-        None
-    } else {
-        Some(scene)
-    }
-}
-fn widget_schedule(scene: usize, seen: bool, seconds: f64, enabled: bool) -> WorkSchedule {
-    if !enabled {
-        return WorkSchedule::Idle;
-    }
-    match capsule_scene(scene, seen) {
-        None => WorkSchedule::Idle,
-        Some(0 | 3 | 8) => work_schedule(seconds, true),
-        Some(_) => WorkSchedule::Frames,
-    }
-}
-
-fn widget_opacity(scene: usize, seen: bool, seconds: f64, reduced: bool) -> f64 {
-    match capsule_scene(scene, seen) {
-        Some(0 | 3 | 8) => work_opacity(seconds, reduced),
-        Some(_) => 1.0,
-        None => 0.0,
-    }
-}
-fn quota_effect_visible(
-    scene: usize,
-    seen: bool,
-    seconds: f64,
-    remaining: f64,
-    enabled: bool,
-) -> bool {
-    enabled && remaining > 0.0 && widget_opacity(scene, seen, seconds, false) < 1.0
-}
-fn quota_effect_active(s: &State) -> bool {
-    quota_effect_visible(
-        s.scene,
-        s.seen,
-        s.start.elapsed().as_secs_f64(),
-        s.quota_value.value(),
-        s.available && !s.reduced && !s.system_reduced,
-    )
+pub(crate) fn fixture(scene: usize, seen: bool) -> Data<'static> {
+    use Quota::*;
+    let mut d = Data {
+        quotas: [
+            Fresh(72., "今天 19:30 重置"),
+            Fresh(40., "12 月 21 日 10:00 重置"),
+        ],
+        health: Health::Ready,
+        task: Task::Working,
+        title: "重构任务栏组件",
+        seen,
+    };
+    (d.task, d.title) = match scene {
+        1 => (Task::Waiting, "确认导出格式"),
+        2 => (Task::Waiting, "选择要检查的目录"),
+        3 => (Task::Done, "整理发布说明"),
+        4 => (Task::Failed, "运行界面回归测试"),
+        5 => (Task::None, "仅显示可确认的状态"),
+        6 => {
+            d.health = Health::Offline;
+            d.quotas = [Missing; 2];
+            (Task::Waiting, "确认导出格式")
+        }
+        7 | 8 => (Task::None, "没有可确认的任务状态"),
+        9 => {
+            d.health = Health::SignedOut;
+            d.quotas = [Missing; 2];
+            (Task::None, "尚无可确认的任务")
+        }
+        10 => {
+            d.health = Health::Stale;
+            d.quotas = [
+                Old(72., "上次更新于今天 16:10"),
+                Old(40., "上次更新于今天 16:10"),
+            ];
+            (d.task, d.title)
+        }
+        11 => {
+            d.quotas[0] = Missing;
+            (d.task, d.title)
+        }
+        12 => {
+            d.quotas[0] = Pro;
+            (d.task, d.title)
+        }
+        13 => {
+            d.health = Health::Loading;
+            d.quotas = [Missing; 2];
+            (d.task, d.title)
+        }
+        14 => (Task::Working, "优化任务栏胶囊和面板切换的键盘焦点"),
+        _ => (d.task, d.title),
+    };
+    d
 }
 
 struct State {
@@ -120,33 +141,25 @@ struct State {
     runtime: Option<crate::production::Runtime>,
     live: Option<crate::production::View>,
     dpi: u32,
-    dark: bool,
-    theme_mode: u8,
+    ui: Input,
+    settings_writable: bool,
+    tray_only: bool,
+    suspended: bool,
     scene: usize,
     quota_index: usize,
-    quota_value: ValueMotion,
-    quota_width: ValueMotion,
     seen: bool,
     start: Instant,
-    event_time: String,
-    open: bool,
-    settings: bool,
-    reduced: bool,
-    system_reduced: bool,
-    drag: Option<(POINT, i32)>,
-    moved: bool,
-    click_deadline: Option<Instant>,
     preferred_x: Option<i32>,
     widget_rect: RECT,
     taskbar: RECT,
     gaps: Vec<(i32, i32)>,
-    panel_motion: PanelMotion,
-    frame_timer: bool,
-    wake_timer: bool,
+    panel_bounds: RECT,
+    panel_cache: Option<Canvas>,
+    frame_ms: u32,
+    dismiss_timer: bool,
     paint_counts: [u64; 2],
     widget_surface_ok: Option<bool>,
-    focus: usize,
-    notice: String,
+    panel_surface_ok: Option<bool>,
     available: bool,
     menu_open: bool,
     layout_retries: u8,
@@ -154,8 +167,26 @@ struct State {
     positioning: bool,
     layout: LayoutProbe,
     taskbar_created: u32,
+    tray_ready: Option<bool>,
 }
-
+impl State {
+    fn data(&self) -> Data<'_> {
+        if let Some(view) = &self.live {
+            return bridge::live(view);
+        }
+        let mut data = fixture(self.scene, self.seen);
+        if let Quota::Fresh(v, _) = &mut data.quotas[0] {
+            *v = DEMO_QUOTAS[self.quota_index];
+        }
+        data
+    }
+    fn visible(&self) -> bool {
+        self.ui.display() || self.ui.fraction > 0.
+    }
+    fn factor(&self) -> f32 {
+        self.dpi as f32 / 96.
+    }
+}
 type TaskbarSpace = (RECT, Vec<(i32, i32)>, u32);
 struct LayoutProbe {
     request: std::sync::mpsc::SyncSender<()>,
@@ -217,109 +248,6 @@ fn ready() -> bool {
 fn scale(v: i32, dpi: u32) -> i32 {
     (v as f64 * dpi as f64 / 96.0).round() as i32
 }
-fn rgb(v: u32) -> COLORREF {
-    COLORREF(((v & 255) << 16) | (v & 0xff00) | ((v >> 16) & 255))
-}
-fn blend(a: u32, b: u32, t: f64) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    [16, 8, 0].iter().fold(0, |v, &n| {
-        v | (((((a >> n) & 255) as f64 * (1.0 - t) + ((b >> n) & 255) as f64 * t).round() as u32)
-            << n)
-    })
-}
-fn quota_color(p: f64, dark: bool) -> u32 {
-    let points = if dark {
-        [
-            (0., 0xea786c),
-            (5., 0xea786c),
-            (20., 0xe6a45f),
-            (40., 0xdab66f),
-            (60., 0xa2be80),
-            (100., 0x7bc89f),
-        ]
-    } else {
-        [
-            (0., 0xbe3f36),
-            (5., 0xbe3f36),
-            (20., 0xa95715),
-            (40., 0x8b6c22),
-            (60., 0x5d752d),
-            (100., 0x26764c),
-        ]
-    };
-    let p = p.clamp(0., 100.);
-    for pair in points.windows(2) {
-        if p <= pair[1].0 {
-            return blend(
-                pair[0].1,
-                pair[1].1,
-                (p - pair[0].0) / (pair[1].0 - pair[0].0),
-            );
-        }
-    }
-    points[5].1
-}
-fn clock_text() -> String {
-    native::system_time_to_local(SystemTime::now())
-        .map(|t| format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond))
-        .unwrap_or_else(|| "--:--:--".into())
-}
-fn quota_bar_width(remaining: f64) -> i32 {
-    if remaining <= 0. {
-        0
-    } else {
-        (110. * remaining.clamp(0., 100.) / 100.).round() as i32
-    }
-}
-fn quota_bar_color(remaining: f64, dark: bool) -> u32 {
-    let points = if dark {
-        [
-            (0., 0x8b4541),
-            (5., 0x8b4541),
-            (20., 0x985e31),
-            (40., 0x8a713a),
-            (72., 0x4f805f),
-            (100., 0x417859),
-        ]
-    } else {
-        [
-            (0., 0xe7a9a2),
-            (5., 0xe7a9a2),
-            (20., 0xe8b890),
-            (40., 0xdcc48c),
-            (72., 0xa5cba4),
-            (100., 0x92cda9),
-        ]
-    };
-    let p = remaining.clamp(0., 100.);
-    for pair in points.windows(2) {
-        if p <= pair[1].0 {
-            return blend(
-                pair[0].1,
-                pair[1].1,
-                (p - pair[0].0) / (pair[1].0 - pair[0].0),
-            );
-        }
-    }
-    points[5].1
-}
-unsafe fn cycle_demo_quota(reverse: bool) {
-    if read(|s| s.runtime.is_some()) {
-        return;
-    }
-    edit(|s| {
-        s.quota_index =
-            (s.quota_index + if reverse { DEMO_QUOTAS.len() - 1 } else { 1 }) % DEMO_QUOTAS.len();
-        let value = DEMO_QUOTAS[s.quota_index];
-        let now = Instant::now();
-        let reduced = s.reduced || s.system_reduced;
-        s.quota_value.target(value, now, reduced);
-        s.quota_width
-            .target(quota_bar_width(value) as f64, now, reduced);
-    });
-    sync_animation_timers();
-    invalidate();
-}
 fn motion_disabled() -> bool {
     unsafe {
         let mut enabled = BOOL(1);
@@ -366,6 +294,17 @@ fn choose_x(gaps: &[(i32, i32)], width: i32, preferred: Option<i32>) -> Option<i
 }
 unsafe fn taskbar_space() -> Option<(RECT, Vec<(i32, i32)>, u32)> {
     let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+    // Auto-hide can conceal the parent without hiding the child HWND.
+    let mut appbar = windows::Win32::UI::Shell::APPBARDATA::default();
+    appbar.cbSize = std::mem::size_of_val(&appbar) as u32;
+    if windows::Win32::UI::Shell::SHAppBarMessage(
+        windows::Win32::UI::Shell::ABM_GETSTATE,
+        &mut appbar,
+    ) & 1
+        != 0
+    {
+        return None;
+    }
     let rect = native::get_window_rect_safe(taskbar)?;
     let dpi = GetDpiForWindow(taskbar).max(96);
     // Fail closed when accessibility cannot prove a free gap; tray stays usable.
@@ -411,12 +350,6 @@ unsafe fn taskbar_space() -> Option<(RECT, Vec<(i32, i32)>, u32)> {
         dpi,
     ))
 }
-unsafe fn round_window(hwnd: HWND, w: i32, h: i32, r: i32) {
-    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-    if SetWindowRgn(hwnd, region, true) == 0 {
-        let _ = DeleteObject(region);
-    }
-}
 unsafe fn create_taskbar_widget(is_demo: bool) -> windows::core::Result<HWND> {
     let previous = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
         .ok()
@@ -424,14 +357,14 @@ unsafe fn create_taskbar_widget(is_demo: bool) -> windows::core::Result<HWND> {
     let created = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         if is_demo {
-            w!("CodexUsageDemo")
+            w!("IntelliQDemo")
         } else {
-            w!("CodexUsageProduction")
+            w!("IntelliQProduction")
         },
         if is_demo {
-            w!("Codex · 模拟任务")
+            w!("智量 IntelliQ · 模拟任务")
         } else {
-            w!("Codex · 真实数据")
+            w!("智量 IntelliQ · 真实数据")
         },
         WS_POPUP,
         0,
@@ -497,13 +430,26 @@ unsafe fn position() {
     position_inner();
     edit(|s| s.positioning = false);
 }
+fn ensure_tray() {
+    let ok = tray_icon::ensure(read(|s| s.host), "智量 IntelliQ · 右键打开设置 / 退出");
+    if read(|s| s.tray_ready) != Some(ok) {
+        diagnose::log(format!("tray registration_ready={ok}"));
+        edit(|s| s.tray_ready = Some(ok));
+    }
+}
 unsafe fn position_inner() {
-    let space = read(|s| s.layout.latest.clone());
-    let (widget, panel, open) = read(|s| (s.widget, s.panel, s.open || s.panel_motion.active()));
+    let space = read(|s| {
+        if s.tray_only || s.suspended {
+            None
+        } else {
+            s.layout.latest.clone()
+        }
+    });
+    let (widget, panel, open) = read(|s| (s.widget, s.panel, s.visible()));
     let Some((bar, gaps, dpi)) = space else {
         // Keep the last verified slot through at most three 150 ms transient
         // failures, only while the same taskbar geometry is still present.
-        let hold = read(|s| s.available && s.layout_retries < 3)
+        let hold = read(|s| !s.tray_only && !s.suspended && s.available && s.layout_retries < 3)
             && FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
                 .ok()
                 .and_then(native::get_window_rect_safe)
@@ -514,6 +460,19 @@ unsafe fn position_inner() {
         if !hold {
             edit(|s| s.available = false);
             let _ = ShowWindow(widget, SW_HIDE);
+            // Safe-gap failure does not mean the taskbar geometry/DPI is unknown.
+            // Tray details must still open at the correct scale and work-area edge.
+            if let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if let Some(rect) = native::get_window_rect_safe(taskbar) {
+                    edit(|s| {
+                        s.dpi = GetDpiForWindow(taskbar).max(96);
+                        s.taskbar = rect;
+                    });
+                }
+            }
+            if open {
+                position_panel(panel);
+            }
         }
         if edit(|s| {
             if s.layout_retries < 3 {
@@ -547,6 +506,7 @@ unsafe fn position_inner() {
     if !attached && !attach_taskbar_widget(widget, taskbar) {
         let _ = ShowWindow(widget, SW_HIDE);
         edit(|s| s.available = false);
+        sync_animation_timers();
         diagnose::log("taskbar attach failed; using tray fallback");
         return;
     }
@@ -555,7 +515,7 @@ unsafe fn position_inner() {
         tray_icon::sync(
             read(|s| s.host),
             Some(&tray_icon::TrayIconData {
-                tooltip: "Codex · 右键打开设置 / 退出".into(),
+                tooltip: "智量 IntelliQ · 右键打开设置 / 退出".into(),
             }),
         );
     }
@@ -587,7 +547,7 @@ unsafe fn position_inner() {
         edit(|s| s.widget_rect = r);
         if changed {
             move_taskbar_widget(widget, r, true);
-            round_window(widget, scale(WIDGET_W, dpi), scale(40, dpi), scale(40, dpi));
+            let _ = InvalidateRect(widget, None, false);
         }
     } else {
         let _ = ShowWindow(widget, SW_HIDE);
@@ -598,15 +558,7 @@ unsafe fn position_inner() {
     sync_animation_timers();
 }
 unsafe fn position_panel(panel: HWND) {
-    let height = read(|s| if s.settings { PANEL_H } else { DETAIL_H });
     let (r, bar, dpi, available) = read(|s| (s.widget_rect, s.taskbar, s.dpi, s.available));
-    // Details are always a tool popup, including --open-panel and tray fallback.
-    // Expanding the widget must never create a second taskbar application icon.
-    let style = GetWindowLongPtrW(panel, GWL_EXSTYLE);
-    let next = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-    if next != style {
-        SetWindowLongPtrW(panel, GWL_EXSTYLE, next);
-    }
     let monitor = MonitorFromPoint(
         POINT {
             x: bar.left,
@@ -619,227 +571,252 @@ unsafe fn position_panel(panel: HWND) {
         ..Default::default()
     };
     let _ = GetMonitorInfoW(monitor, &mut info);
-    let x = if available {
-        r.left
+    let width = scale(W as i32, dpi);
+    let height = scale(H as i32, dpi);
+    let left = if available {
+        r.left + (r.right - r.left - width) / 2
     } else {
-        info.rcWork.right - scale(412, dpi)
+        info.rcWork.right - width - scale(12, dpi)
     };
-    let x = x.clamp(
+    let left = left.clamp(
         info.rcWork.left,
-        (info.rcWork.right - scale(400, dpi)).max(info.rcWork.left),
+        (info.rcWork.right - width).max(info.rcWork.left),
     );
-    let y = (bar.top - scale(height + 8, dpi)).max(info.rcWork.top)
-        + read(|s| ((1.0 - s.panel_motion.value()) * scale(8, dpi) as f64).round() as i32);
-    let target = RECT {
-        left: x,
-        top: y,
-        right: x + scale(400, dpi),
-        bottom: y + scale(height, dpi),
+    let bottom = if available {
+        r.top - scale(GAP as i32, dpi)
+    } else {
+        info.rcWork.bottom - scale(12, dpi)
     };
-    let old = native::get_window_rect_safe(panel).unwrap_or_default();
-    if old != target {
+    let top = (bottom - height).max(info.rcWork.top);
+    let bounds = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    let pad = scale(PAD, dpi);
+    let target = RECT {
+        left: left - pad,
+        top: top - pad,
+        right: left + width + pad,
+        bottom: top + height + pad,
+    };
+    if native::get_window_rect_safe(panel) != Some(target) || read(|s| s.panel_bounds != bounds) {
+        edit(|s| {
+            s.panel_bounds = bounds;
+            s.panel_cache = None;
+        });
         let _ = SetWindowPos(
             panel,
             HWND_TOPMOST,
-            x,
-            y,
-            scale(400, dpi),
-            scale(height, dpi),
+            target.left,
+            target.top,
+            width + 2 * pad,
+            height + 2 * pad,
             SWP_NOACTIVATE,
         );
-        if old.right - old.left != target.right - target.left
-            || old.bottom - old.top != target.bottom - target.top
-        {
-            round_window(panel, scale(400, dpi), scale(height, dpi), scale(32, dpi));
-        }
+        let _ = InvalidateRect(panel, None, false);
     }
 }
 
+// Reuse the reviewed state machine without holding RefCell borrows across Win32 callbacks.
+fn input<R>(f: impl FnOnce(&mut Input, &Data<'_>) -> R) -> R {
+    edit(|s| {
+        let mut ui = s.ui;
+        let result = f(&mut ui, &s.data());
+        s.ui = ui;
+        result
+    })
+}
+fn clock() {
+    edit(|s| s.ui.style.time = s.start.elapsed().as_secs_f32());
+}
 unsafe fn sync_animation_timers() {
-    let (hwnd, frames, wake) = read(|s| {
-        let plan = widget_schedule(
-            s.scene,
-            s.seen,
-            s.start.elapsed().as_secs_f64(),
-            s.available && !s.reduced && !s.system_reduced,
-        );
-        let quota_changing = (s.quota_value.active() || s.quota_width.active())
-            && !s.reduced
-            && !s.system_reduced
-            && ((s.open && !s.settings)
-                || (s.available
-                    && widget_opacity(s.scene, s.seen, s.start.elapsed().as_secs_f64(), false)
-                        < 1.0));
-        let frames = s.panel_motion.active()
-            || plan == WorkSchedule::Frames
-            || quota_effect_active(s)
-            || quota_changing;
-        let wake = if !frames {
-            if let WorkSchedule::WakeAfter(ms) = plan {
-                Some(ms)
-            } else {
-                None
-            }
+    let (host, old, ms, dismiss, open) = read(|s| {
+        let wave = !s.ui.style.still()
+            && (s.available || s.ui.open && !s.ui.style.settings)
+            && s.data().task == Task::Working;
+        let ms = if s.ui.pending() {
+            16
+        } else if wave {
+            50
         } else {
-            None
+            0
         };
-        (s.host, frames, wake)
+        (s.host, s.frame_ms, ms, s.dismiss_timer, s.ui.open)
     });
-    if frames != read(|s| s.frame_timer) {
-        if frames {
-            SetTimer(hwnd, TIMER_ANIMATION, 16, None);
+    if old != ms {
+        if ms == 0 {
+            let _ = KillTimer(host, TIMER_ANIMATION);
         } else {
-            let _ = KillTimer(hwnd, TIMER_ANIMATION);
+            SetTimer(host, TIMER_ANIMATION, ms, None);
         }
-        edit(|s| s.frame_timer = frames);
-        diagnose::log(format!(
-            "demo animation timer {}",
-            if frames { "started" } else { "stopped" }
-        ));
+        edit(|s| s.frame_ms = ms);
     }
-    if let Some(ms) = wake {
-        if !read(|s| s.wake_timer) {
-            SetTimer(hwnd, TIMER_WORK_WAKE, ms, None);
-            edit(|s| s.wake_timer = true);
+    if dismiss != open {
+        if open {
+            SetTimer(host, TIMER_DISMISS, 60, None);
+        } else {
+            let _ = KillTimer(host, TIMER_DISMISS);
         }
-    } else if read(|s| s.wake_timer) {
-        let _ = KillTimer(hwnd, TIMER_WORK_WAKE);
-        edit(|s| s.wake_timer = false);
+        edit(|s| s.dismiss_timer = open);
     }
 }
-
-unsafe fn apply_panel_motion() {
-    let (panel, value, closed) = read(|s| {
+unsafe fn redraw(wave_only: bool) {
+    let (widget, panel, available, visible, settings) = read(|s| {
         (
+            s.widget,
             s.panel,
-            s.panel_motion.value(),
-            !s.open && !s.panel_motion.active(),
+            s.available,
+            s.visible(),
+            s.ui.style.settings,
         )
     });
-    let _ =
-        SetLayeredWindowAttributes(panel, COLORREF(0), (value * 255.0).round() as u8, LWA_ALPHA);
-    if closed {
-        let _ = ShowWindow(panel, SW_HIDE);
-    } else {
-        position_panel(panel);
+    if available && !widget.is_invalid() {
+        let _ = InvalidateRect(widget, None, false);
     }
-}
-
-unsafe fn motion_preference_changed() {
-    edit(|s| {
-        if s.reduced || s.system_reduced {
-            s.panel_motion.finish();
-            s.quota_value.finish();
-            s.quota_width.finish();
-        } else {
-            s.panel_motion.advance(Instant::now());
+    if visible {
+        if !wave_only {
+            edit(|s| s.panel_cache = None);
         }
-    });
-    apply_panel_motion();
+        if !IsWindowVisible(panel).as_bool() {
+            position_panel(panel);
+            let _ = ShowWindow(panel, SW_SHOWNOACTIVATE);
+        }
+        if !wave_only || !settings {
+            let _ = InvalidateRect(panel, None, false);
+        }
+    } else if IsWindowVisible(panel).as_bool() {
+        edit(|s| s.panel_cache = None);
+        let _ = ShowWindow(panel, SW_HIDE);
+    }
     sync_animation_timers();
-    invalidate();
 }
 unsafe fn invalidate() {
-    let (w, p) = read(|s| (s.widget, s.panel));
-    if IsWindow(w).as_bool() {
-        let _ = InvalidateRect(w, None, false);
-    }
-    let _ = InvalidateRect(p, None, false);
+    redraw(false);
 }
-unsafe fn close_panel() {
-    if !read(|s| s.open) {
-        return;
-    }
-    let widget = edit(|s| {
-        s.open = false;
-        s.panel_motion
-            .target(false, Instant::now(), s.reduced || s.system_reduced);
-        s.host
-    });
-    let _ = KillTimer(widget, TIMER_DISMISS);
-    apply_panel_motion();
-    sync_animation_timers();
+unsafe fn focus_panel() {
+    let panel = read(|s| s.panel);
+    let _ = SetForegroundWindow(panel);
+    let _ = SetFocus(panel);
 }
-unsafe fn cancel_single_click() {
-    let _ = KillTimer(read(|s| s.host), TIMER_SINGLE_CLICK);
-    edit(|s| s.click_deadline = None);
-}
-unsafe fn schedule_single_click() {
-    if let Some(deadline) = read(|s| s.click_deadline) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        SetTimer(
-            read(|s| s.host),
-            TIMER_SINGLE_CLICK,
-            remaining
-                .as_millis()
-                .saturating_add(1)
-                .min(u32::MAX as u128) as u32,
-            None,
-        );
+unsafe fn handle(request: Request, target: Target, was_open: bool) {
+    match request {
+        Request::OpenCodex => {
+            if read(|s| s.runtime.is_some()) {
+                return_to_codex();
+            } else {
+                if !read(|s| s.ui.open) {
+                    toggle_panel_with_read(false);
+                }
+                edit(|s| s.ui.notice("演示模式下不会打开 Codex"));
+            }
+        }
+        Request::Read => {
+            edit(|s| {
+                if !s.data().task.result() {
+                    return;
+                }
+                if let Some(runtime) = &mut s.runtime {
+                    runtime.acknowledge();
+                } else {
+                    s.seen = true;
+                }
+            });
+            update_live();
+        }
+        Request::Reload => {
+            edit(|s| {
+                if let Some(runtime) = &s.runtime {
+                    runtime.refresh();
+                } else {
+                    s.ui.notice("已刷新演示数据");
+                }
+            });
+        }
+
+        Request::None => {}
     }
+    match target {
+        Target::Theme(_) | Target::Reduce => {
+            if read(|s| s.ui.style.theme == 0) {
+                let light = !theme::is_dark_mode();
+                edit(|s| s.ui.style.light = light);
+            }
+            persist_settings();
+        }
+        Target::Home => {
+            edit(|s| {
+                s.preferred_x = None;
+                s.ui.notice("已恢复默认位置");
+            });
+            persist_settings();
+            position();
+        }
+        _ => {}
+    }
+    invalidate();
+    if !was_open && read(|s| s.ui.open) {
+        focus_panel();
+    }
+}
+unsafe fn activate(target: Target) {
+    clock();
+    let was_open = read(|s| s.ui.open);
+    let req = input(|ui, d| ui.activate(target, d));
+    handle(req, target, was_open);
 }
 unsafe fn toggle_panel() {
     toggle_panel_with_read(true);
 }
-unsafe fn toggle_panel_with_read(mark_read: bool) {
-    if read(|s| s.open) {
-        close_panel();
+unsafe fn toggle_panel_with_read(mark: bool) {
+    edit(|s| s.ui.cancel());
+    if mark {
+        activate(Target::Widget);
+    } else {
+        clock();
+        edit(|s| {
+            s.ui.open = true;
+            s.ui.style.settings = false;
+            s.ui.style.focus = Target::Nothing;
+        });
+        invalidate();
+        focus_panel();
+    }
+}
+unsafe fn close_panel() {
+    if read(|s| s.ui.open) {
+        clock();
+        edit(|s| s.ui.dismiss());
+        invalidate();
+    }
+}
+unsafe fn open_settings() {
+    edit(|s| s.ui.cancel());
+    activate(Target::Settings);
+}
+unsafe fn scene(i: usize) {
+    if read(|s| s.runtime.is_some()) || i >= SCENES.len() {
         return;
     }
-    let p = edit(|s| {
-        s.open = true;
-        if s.panel_motion.value() == 0.0 {
-            s.settings = false;
-            s.focus = 0;
-        }
-        s.panel_motion
-            .target(true, Instant::now(), s.reduced || s.system_reduced);
-        if mark_read && matches!(s.scene, 3 | 4 | 7) {
-            s.seen = true;
-        }
-        if mark_read {
-            if let Some(runtime) = &mut s.runtime {
-                runtime.acknowledge();
-            }
-        }
-        s.panel
+    edit(|s| {
+        s.ui.cancel();
+        s.scene = i;
+        s.seen = false;
+        s.quota_index = 0;
+        s.ui.weekly = false;
+        s.ui.style.turn = 0.;
     });
-    apply_panel_motion();
-    let _ = ShowWindow(p, SW_SHOW);
-    let _ = SetForegroundWindow(p);
-    let _ = SetFocus(p);
     invalidate();
-    SetTimer(read(|s| s.host), TIMER_DISMISS, 50, None);
-    sync_animation_timers();
 }
-unsafe fn scene(index: usize) {
+unsafe fn cycle_demo_quota(reverse: bool) {
     if read(|s| s.runtime.is_some()) {
         return;
     }
     edit(|s| {
-        s.scene = index;
-        s.seen = false;
-        s.start = Instant::now();
-        s.event_time = clock_text();
-        s.notice.clear();
+        let n = DEMO_QUOTAS.len();
+        s.quota_index = (s.quota_index + if reverse { n - 1 } else { 1 }) % n;
     });
-    invalidate();
-    // Discard a previous cycle's pending one-shot deadline.
-    let _ = KillTimer(read(|s| s.host), TIMER_WORK_WAKE);
-    edit(|s| s.wake_timer = false);
-    sync_animation_timers();
-}
-unsafe fn open_settings() {
-    if !read(|s| s.open) {
-        toggle_panel_with_read(false);
-    }
-    edit(|s| {
-        s.settings = true;
-        s.focus = 0;
-    });
-    position_panel(read(|s| s.panel));
-    let _ = SetForegroundWindow(read(|s| s.panel));
-    let _ = SetFocus(read(|s| s.panel));
     invalidate();
 }
 unsafe fn context_menu(_hwnd: HWND, from_tray: bool) {
@@ -860,8 +837,10 @@ unsafe fn context_menu(_hwnd: HWND, from_tray: bool) {
             format!("{}", i + 1)
         } else if i == 9 {
             "0".into()
-        } else {
+        } else if i == 10 {
             "S".into()
+        } else {
+            "".into()
         };
         let text = native::wide_str(&format!("{shortcut}  {name}"));
         let flags = if read(|s| s.scene) == i {
@@ -909,40 +888,41 @@ unsafe fn context_menu(_hwnd: HWND, from_tray: bool) {
     edit(|s| s.menu_open = false);
     let _ = DestroyMenu(menu);
     match command {
-        100..=110 => scene(command - 100),
+        100..=114 => scene(command - 100),
         208 => read(|s| {
             if let Some(runtime) = &s.runtime {
                 runtime.refresh();
             }
         }),
-        201 => cycle_theme(),
+        201 => activate(Target::Theme((read(|s| s.ui.style.theme) + 1) % 3)),
         206 => open_settings(),
         205 => cycle_demo_quota(false),
         207 => cycle_demo_quota(true),
-        202 => {
-            edit(|s| s.reduced = !s.reduced);
-            motion_preference_changed();
-        }
-        203 => {
-            edit(|s| s.preferred_x = None);
-            position();
-        }
+        202 => activate(Target::Reduce),
+        203 => activate(Target::Home),
         204 => {
             let _ = DestroyWindow(read(|s| s.host));
         }
         _ => {}
     }
 }
-unsafe fn cycle_theme() {
-    edit(|s| {
-        s.theme_mode = (s.theme_mode + 1) % 3;
-        s.dark = match s.theme_mode {
-            1 => true,
-            2 => false,
-            _ => theme::is_dark_mode(),
-        };
+fn persist_settings() {
+    let (demo, writable, value) = read(|s| {
+        (
+            s.runtime.is_none(),
+            s.settings_writable,
+            crate::settings::Settings {
+                schema: 1,
+                theme: s.ui.style.theme,
+                reduced: s.ui.style.reduced,
+                preferred_x: s.preferred_x,
+            },
+        )
     });
-    invalidate();
+    if !writable || crate::settings::save(&crate::settings::path(demo), &value).is_err() {
+        diagnose::log("settings save_failed");
+        edit(|s| s.ui.notice("未能保存设置，请检查目录权限与空间"));
+    }
 }
 unsafe fn return_to_codex() {
     if read(|s| s.activation_pending) {
@@ -1001,7 +981,7 @@ unsafe fn return_to_codex() {
             close_panel();
             edit(|s| {
                 s.activation_pending = true;
-                s.notice.clear();
+                s.ui.style.notice = "";
             });
             let recipient = read(|s| s.host.0 as isize);
             std::thread::spawn(move || unsafe {
@@ -1027,17 +1007,17 @@ unsafe fn return_to_codex() {
         if activated {
             close_panel();
         } else {
-            if !read(|s| s.open) {
+            if !read(|s| s.ui.open) {
                 toggle_panel_with_read(false);
             }
-            edit(|s| s.notice = "无法激活 Codex，请从任务栏打开".into());
+            edit(|s| s.ui.notice("无法激活 Codex，请从任务栏打开"));
             invalidate();
         }
     } else {
-        if !read(|s| s.open) {
+        if !read(|s| s.ui.open) {
             toggle_panel_with_read(false);
         }
-        edit(|s| s.notice = "未找到 Codex 窗口，请从任务栏打开".into());
+        edit(|s| s.ui.notice("未找到 Codex 窗口，请从任务栏打开"));
         invalidate();
     }
 }
@@ -1087,574 +1067,7 @@ fn is_codex_path(path: &str) -> bool {
     (path.contains("\\windowsapps\\openai.codex_") && path.ends_with("\\app\\chatgpt.exe"))
         || path.ends_with("\\codex.exe")
 }
-
-struct Canvas {
-    dc: HDC,
-    dpi: u32,
-    bg: u32,
-    fg: u32,
-    muted: u32,
-    border: u32,
-    dark: bool,
-}
-impl Canvas {
-    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left: scale(x, self.dpi),
-            top: scale(y, self.dpi),
-            right: scale(x + w, self.dpi),
-            bottom: scale(y + h, self.dpi),
-        }
-    }
-    unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        let brush = CreateSolidBrush(rgb(color));
-        FillRect(self.dc, &self.rect(x, y, w, h), brush);
-        let _ = DeleteObject(brush);
-    }
-    unsafe fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, border: u32) {
-        let brush = CreateSolidBrush(rgb(color));
-        let pen = CreatePen(PS_SOLID, scale(1, self.dpi).max(1), rgb(border));
-        let oldb = SelectObject(self.dc, brush);
-        let oldp = SelectObject(self.dc, pen);
-        let rc = self.rect(x, y, w, h);
-        let _ = RoundRect(
-            self.dc,
-            rc.left,
-            rc.top,
-            rc.right,
-            rc.bottom,
-            scale(r * 2, self.dpi),
-            scale(r * 2, self.dpi),
-        );
-        SelectObject(self.dc, oldb);
-        SelectObject(self.dc, oldp);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
-    }
-    unsafe fn text(
-        &self,
-        text: &str,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        size: i32,
-        color: u32,
-        weight: i32,
-        align: DRAW_TEXT_FORMAT,
-    ) {
-        // An empty Vec exposes a dangling (non-null) pointer. This USER32
-        // implementation dereferences it even with cchText=0. Empty labels
-        // need no GDI resources or native draw call.
-        if text.is_empty() {
-            return;
-        }
-        let font = CreateFontW(
-            -scale(size, self.dpi),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_TT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let old = SelectObject(self.dc, font);
-        SetTextColor(self.dc, rgb(color));
-        let _ = SetBkMode(self.dc, TRANSPARENT);
-        let mut text: Vec<u16> = text.encode_utf16().collect();
-        let mut rect = self.rect(x, y, w, h);
-        DrawTextW(
-            self.dc,
-            &mut text,
-            &mut rect,
-            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align,
-        );
-        SelectObject(self.dc, old);
-        let _ = DeleteObject(font);
-    }
-    unsafe fn label(&self, text: &str, x: i32, y: i32, w: i32, h: i32, size: i32, color: u32) {
-        self.text(text, x, y, w, h, size, color, 400, DT_LEFT);
-    }
-    unsafe fn button(&self, text: &str, y: i32, primary: bool, focused: bool) {
-        let color = if primary { self.fg } else { self.bg };
-        let fg = if primary { self.bg } else { self.fg };
-        self.rounded(
-            20,
-            y,
-            360,
-            36,
-            18,
-            color,
-            if focused {
-                quota_color(72., self.dark)
-            } else if primary {
-                color
-            } else {
-                self.border
-            },
-        );
-        self.text(text, 24, y, 352, 36, 14, fg, 500, DT_CENTER);
-    }
-}
-fn state_color(scene: usize, dark: bool) -> u32 {
-    let colors = match scene {
-        1 => (0xe5c18d, 0x80551c),
-        2 => (0xc7b8e8, 0x71519b),
-        3 => (0xaed0b6, 0x326746),
-        4 => (0xe4aaa5, 0xa7433b),
-        6 => (0xe4b58e, 0x925321),
-        7 => (0xbac3d2, 0x526175),
-        8 => (0xc5c8ce, 0x555e6b),
-        9 => (0xafc7dd, 0x406681),
-        10 => (0xe3c395, 0x806025),
-        _ => (0xf3f4f6, 0x30343b),
-    };
-    if dark {
-        colors.0
-    } else {
-        colors.1
-    }
-}
-
-/// Small native line icons matching the design's shield/chat/check/etc. silhouettes.
-unsafe fn status_icon(dc: HDC, x: i32, y: i32, size: i32, scene: usize, color: u32) {
-    let point = |a: i32, b: i32| POINT {
-        x: x + (a * size + 12) / 24,
-        y: y + (b * size + 12) / 24,
-    };
-    let pen = CreatePen(PS_SOLID, (size / 14).max(1), rgb(color));
-    let old_pen = SelectObject(dc, pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let line = |coords: &[(i32, i32)]| {
-        let pts: Vec<POINT> = coords.iter().map(|&(a, b)| point(a, b)).collect();
-        let _ = Polyline(dc, &pts);
-    };
-    let circle = |a, b, c, d| {
-        let p = point(a, b);
-        let q = point(c, d);
-        let _ = Ellipse(dc, p.x, p.y, q.x, q.y);
-    };
-    match scene {
-        1 => {
-            line(&[
-                (12, 2),
-                (3, 6),
-                (4, 14),
-                (7, 18),
-                (12, 22),
-                (17, 18),
-                (20, 14),
-                (21, 6),
-                (12, 2),
-            ]);
-            line(&[(12, 7), (12, 13)]);
-            line(&[(12, 16), (12, 18)]);
-        }
-        2 => {
-            line(&[
-                (5, 4),
-                (18, 4),
-                (22, 8),
-                (22, 15),
-                (18, 19),
-                (9, 19),
-                (3, 22),
-                (4, 16),
-                (2, 12),
-                (2, 8),
-                (5, 4),
-            ]);
-        }
-        6 => {
-            line(&[(2, 7), (6, 4), (12, 3), (18, 4), (22, 7)]);
-            line(&[(7, 12), (12, 10), (17, 12)]);
-            line(&[(10, 16), (12, 15), (14, 16)]);
-            circle(11, 19, 13, 21);
-            line(&[(2, 2), (22, 22)]);
-        }
-        9 => {
-            circle(8, 2, 16, 10);
-            line(&[
-                (4, 22),
-                (4, 18),
-                (6, 14),
-                (10, 13),
-                (14, 13),
-                (18, 14),
-                (20, 18),
-                (20, 22),
-            ]);
-        }
-        _ => {
-            circle(2, 2, 22, 22);
-            match scene {
-                3 => line(&[(7, 12), (10, 15), (17, 8)]),
-                4 => {
-                    line(&[(8, 8), (16, 16)]);
-                    line(&[(16, 8), (8, 16)]);
-                }
-                7 => {
-                    line(&[(9, 7), (9, 17)]);
-                    line(&[(15, 7), (15, 17)]);
-                }
-                8 => {
-                    line(&[
-                        (8, 8),
-                        (9, 6),
-                        (14, 6),
-                        (16, 8),
-                        (15, 11),
-                        (12, 13),
-                        (12, 15),
-                    ]);
-                    line(&[(12, 17), (12, 19)]);
-                }
-                10 => {
-                    line(&[(12, 6), (12, 12), (16, 14)]);
-                }
-                _ => {}
-            }
-        }
-    }
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
-    let _ = DeleteObject(pen);
-}
-
-unsafe fn paint_status_label(c: &Canvas, scene: usize, opacity: f64) {
-    let label = SCENES[scene];
-    let color = blend(
-        if c.dark { 0x222326 } else { 0xfcfcfd },
-        state_color(scene, c.dark),
-        opacity,
-    );
-    let font = CreateFontW(
-        -scale(14, c.dpi),
-        0,
-        0,
-        0,
-        500,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        OUT_TT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
-    let old_font = SelectObject(c.dc, font);
-    let old_spacing = SetTextCharacterExtra(c.dc, scale(1, c.dpi));
-    let mut text: Vec<u16> = label.encode_utf16().collect();
-    let mut size = SIZE::default();
-    let _ = GetTextExtentPoint32W(c.dc, &text, &mut size);
-    let icon_width = scale(14, c.dpi);
-    let gap = scale(8, c.dpi);
-    let left = (scale(WIDGET_W, c.dpi) - size.cx - icon_width - gap) / 2;
-    status_icon(c.dc, left, scale(13, c.dpi), icon_width, scene, color);
-    SetTextColor(c.dc, rgb(color));
-    let _ = SetBkMode(c.dc, TRANSPARENT);
-    let mut rect = RECT {
-        left: left + icon_width + gap,
-        top: 0,
-        right: left + icon_width + gap + size.cx + 2,
-        bottom: scale(40, c.dpi),
-    };
-    DrawTextW(
-        c.dc,
-        &mut text,
-        &mut rect,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    SetTextCharacterExtra(c.dc, old_spacing);
-    SelectObject(c.dc, old_font);
-    let _ = DeleteObject(font);
-}
-unsafe fn paint_widget(c: &Canvas, s: &State) {
-    let running = s.scene == 0;
-    let reduced = s.reduced || s.system_reduced;
-    let opacity = widget_opacity(s.scene, s.seen, s.start.elapsed().as_secs_f64(), reduced);
-    let base = if c.dark { 0x222326 } else { 0xfcfcfd };
-    // The window region supplies the rounded silhouette; fill without an outline.
-    c.fill(
-        0,
-        0,
-        WIDGET_W,
-        40,
-        blend(if c.dark { 0x242528 } else { 0xfcfcfd }, base, opacity),
-    );
-    if opacity > 0. {
-        // Smooth radial glow, rasterized at current DPI into the back buffer.
-        let seconds = s.start.elapsed().as_secs_f64();
-        let pulse = if matches!(s.scene, 0 | 3 | 8) {
-            work_glow(seconds, reduced)
-        } else {
-            glow(seconds, reduced)
-        };
-        let center = if running {
-            if c.dark {
-                0xaac5eb
-            } else {
-                0x7f9cbe
-            }
-        } else {
-            state_color(s.scene, c.dark)
-        };
-        let max_alpha = if !running {
-            if c.dark {
-                (16.0 + 32.0 * pulse) / 255.0
-            } else {
-                (12.0 + 24.0 * pulse) / 255.0
-            }
-        } else if c.dark {
-            0.086 + 0.133 * pulse
-        } else {
-            0.071 + 0.11 * pulse
-        };
-        let left = scale(8, c.dpi);
-        let top = scale(2, c.dpi);
-        let width = scale(WIDGET_W - 8, c.dpi) - left;
-        let height = scale(38, c.dpi) - top;
-        let mut pixels = Vec::<u32>::with_capacity((width * height) as usize);
-        for y in top..top + height {
-            for x in left..left + width {
-                let dx = (x as f64 / scale(WIDGET_W / 2, c.dpi) as f64) - 1.;
-                let dy = (y as f64 / scale(20, c.dpi) as f64) - 1.;
-                let radial = (1. - (dx * dx / 0.72 + dy * dy / 6.25).sqrt()).max(0.);
-                let color = blend(
-                    blend(if c.dark { 0x242528 } else { 0xfcfcfd }, base, opacity),
-                    center,
-                    radial * max_alpha * opacity,
-                );
-                pixels.push(color);
-            }
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        StretchDIBits(
-            c.dc,
-            left,
-            top,
-            width,
-            height,
-            0,
-            0,
-            width,
-            height,
-            Some(pixels.as_ptr() as *const _),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        if running {
-            let old_spacing = SetTextCharacterExtra(c.dc, scale(1, c.dpi));
-            c.text(
-                if s.runtime.is_some() {
-                    "任务已开始"
-                } else {
-                    "工作中"
-                },
-                0,
-                0,
-                WIDGET_W,
-                40,
-                14,
-                blend(base, if c.dark { 0xf3f4f6 } else { 0x30343b }, opacity),
-                500,
-                DT_CENTER,
-            );
-            SetTextCharacterExtra(c.dc, old_spacing);
-        } else {
-            paint_status_label(c, s.scene, opacity);
-        }
-    }
-    if opacity < 1. {
-        let remaining = s.quota_value.value();
-        let faded = |color| blend(color, base, opacity);
-        c.text(
-            if let Some(v) = &s.live {
-                if v.selected_window == 1 {
-                    "周额度剩余"
-                } else {
-                    "5 小时剩余"
-                }
-            } else {
-                "5 小时剩余"
-            },
-            16,
-            2,
-            96,
-            19,
-            14,
-            faded(if c.dark { 0xecefec } else { 0x1e271f }),
-            500,
-            DT_LEFT,
-        );
-        c.label(
-            &s.live
-                .as_ref()
-                .map(|v| v.rows[v.selected_window].reset.clone())
-                .unwrap_or_else(|| "15:00 重置".into()),
-            16,
-            22,
-            96,
-            14,
-            10,
-            faded(if c.dark { 0xaeb3ae } else { 0x657169 }),
-        );
-        let track = faded(if c.dark { 0x373d38 } else { 0xe2e9e3 });
-        c.rounded(114, 10, 110, 20, 10, track, track);
-        let width = s.quota_width.value().round() as i32;
-        if width > 0
-            && s.live
-                .as_ref()
-                .is_none_or(|v| v.current_remaining().is_some())
-        {
-            let fill = faded(quota_bar_color(remaining, c.dark));
-            paint_quota_fill(
-                c,
-                width,
-                s.start.elapsed().as_secs_f64(),
-                opacity,
-                fill,
-                !reduced,
-            );
-        }
-        c.text(
-            &if s
-                .live
-                .as_ref()
-                .is_some_and(|v| v.current_remaining().is_none())
-            {
-                "—".into()
-            } else {
-                format!("{remaining:.0}%")
-            },
-            114,
-            10,
-            110,
-            20,
-            12,
-            faded(if c.dark { 0xffffff } else { 0x202b22 }),
-            600,
-            DT_CENTER,
-        );
-    }
-}
-fn quota_fill_geometry(width: i32) -> (i32, i32, i32, i32) {
-    let width = width.clamp(0, 110);
-    (114, 10, width, 20)
-}
-unsafe fn paint_quota_fill(
-    c: &Canvas,
-    width: i32,
-    seconds: f64,
-    opacity: f64,
-    fill: u32,
-    animated: bool,
-) {
-    let (left, top, fill_width, fill_height) = quota_fill_geometry(width);
-    if fill_width == 0 || fill_height == 0 {
-        return;
-    }
-    let x = scale(114, c.dpi);
-    let y = scale(10, c.dpi);
-    let w = scale(110, c.dpi);
-    let h = scale(20, c.dpi);
-    let saved = SaveDC(c.dc);
-    let track = CreateRoundRectRgn(x, y, x + w, y + h, h, h);
-    let rc = c.rect(left, top, fill_width, fill_height);
-    let shape = CreateRoundRectRgn(
-        rc.left,
-        rc.top,
-        rc.left + (rc.right - rc.left).max(h),
-        rc.bottom,
-        h,
-        h,
-    );
-    // Only the quota's width changes. The outer track supplies the rounded
-    // boundary for both fill and particles, including sub-5% transitions.
-    let clip = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-    ExtSelectClipRgn(c.dc, track, RGN_AND);
-    ExtSelectClipRgn(c.dc, shape, RGN_AND);
-    ExtSelectClipRgn(c.dc, clip, RGN_AND);
-    c.fill(114, 10, 110, 20, fill);
-    if animated {
-        let factor = c.dpi as f64 / 96.0;
-        let mut pixels = vec![fill; (w * h) as usize];
-        for index in 0..14 {
-            let p = quota_particle(seconds, index);
-            // Travel across the full track; the current quota clips the flow instead
-            // of squeezing all particles into a small remaining fill.
-            let cx = p.x * scale(110, c.dpi) as f64;
-            let cy = p.y * h as f64;
-            let radius = p.radius * factor;
-            let halo = radius + 2.5 * factor;
-            for y in ((cy - halo).floor() as i32).max(0)..((cy + halo).ceil() as i32).min(h) {
-                for x in ((cx - halo).floor() as i32).max(0)..((cx + halo).ceil() as i32).min(w) {
-                    let distance =
-                        ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
-                    let core = (radius + 0.5 - distance).clamp(0.0, 1.0);
-                    let glow = (1.0 - distance / halo).max(0.0).powi(2);
-                    let alpha = (core * 0.72 + glow * 0.21).min(0.85) * p.opacity * (1.0 - opacity);
-                    let at = (y * w + x) as usize;
-                    pixels[at] = blend(pixels[at], if c.dark { 0xffffff } else { 0xeffff1 }, alpha);
-                }
-            }
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        StretchDIBits(
-            c.dc,
-            x,
-            y,
-            w,
-            h,
-            0,
-            0,
-            w,
-            h,
-            Some(pixels.as_ptr() as *const _),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-    }
-    let _ = RestoreDC(c.dc, saved);
-    let _ = DeleteObject(clip);
-    let _ = DeleteObject(shape);
-    let _ = DeleteObject(track);
-}
 unsafe fn update_live() {
-    let previous_cycle = read(|s| s.start);
     let changed = edit(|s| {
         let Some(runtime) = &mut s.runtime else {
             return false;
@@ -1663,463 +1076,159 @@ unsafe fn update_live() {
             return false;
         };
         let old = s.live.as_ref();
-        let identity_changed = old.is_none_or(|v| {
-            v.generation != view.generation || v.selected_window != view.selected_window
-        });
-        let remaining = view.current_remaining();
-        if identity_changed || old.and_then(|v| v.current_remaining()) != remaining {
-            let value = remaining.unwrap_or(0.);
-            let now = Instant::now();
-            // Never interpolate from a different account or a missing/stale value.
-            let snap = identity_changed
-                || remaining.is_none()
-                || old.and_then(|v| v.current_remaining()).is_none()
-                || s.reduced
-                || s.system_reduced;
-            s.quota_value.target(value, now, snap);
-            s.quota_width
-                .target(quota_bar_width(value) as f64, now, snap);
+        if old.is_none_or(|v| v.generation != view.generation) || !bridge::live(&view).switchable()
+        {
+            s.ui.weekly = false;
+            s.ui.style.turn = 0.;
         }
-        let task_changed = old.is_none_or(|v| {
-            v.task.as_ref().map(|t| &t.key) != view.task.as_ref().map(|t| &t.key)
+        let changed = old.is_none_or(|v| {
+            v.generation != view.generation
+                || v.rows != view.rows
+                || v.sample_label != view.sample_label
+                || v.quota_state != view.quota_state
+                || v.event_status != view.event_status
+                || v.seen != view.seen
                 || v.scene != view.scene
+                || v.task
+                    .as_ref()
+                    .map(|t| (&t.key, &t.title, t.status, &t.label))
+                    != view
+                        .task
+                        .as_ref()
+                        .map(|t| (&t.key, &t.title, t.status, &t.label))
         });
-        if task_changed {
-            s.start = Instant::now();
-        }
-        s.scene = view.scene;
-        s.seen = view.seen;
-        s.event_time = view
-            .task
-            .as_ref()
-            .and_then(|t| native::system_time_to_local(t.at))
-            .map(|t| format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond))
-            .unwrap_or_else(|| "—".into());
-        let changed = task_changed
-            || old.is_none_or(|v| {
-                v.quota_status != view.quota_status
-                    || v.task.as_ref().and_then(|t| t.title.as_ref())
-                        != view.task.as_ref().and_then(|t| t.title.as_ref())
-                    || v.rows != view.rows
-                    || v.generation != view.generation
-                    || v.event_status != view.event_status
-                    || v.seen != view.seen
-                    || v.current_remaining() != remaining
-            });
         s.live = Some(view);
         changed
     });
     if changed {
-        if read(|s| s.start) != previous_cycle {
-            let _ = KillTimer(read(|s| s.host), TIMER_WORK_WAKE);
-            edit(|s| s.wake_timer = false);
-        }
         read(|s| {
             if let Some(v) = &s.live {
-                diagnose::log(format!("real_view quota={} session={:?} weekly={:?} event={} task={:?} state={} seen={}",v.quota_status,v.rows[0].remaining,v.rows[1].remaining,v.event_status,v.task.as_ref().map(|t|&t.label),v.scene,v.seen));
+                diagnose::log(format!(
+                    "real_view quota={} task_present={} state={} seen={}",
+                    v.quota_status_label,
+                    v.task.is_some(),
+                    v.scene,
+                    v.seen
+                ));
             }
         });
         invalidate();
-        sync_animation_timers();
     }
 }
 
-unsafe fn paint_live_panel(c: &Canvas, s: &State, v: &crate::production::View) {
-    let good = v.current_remaining().is_some();
-    c.label(
-        &v.quota_status_label,
-        20,
-        61,
-        360,
-        20,
-        11,
-        if good {
-            state_color(3, c.dark)
-        } else {
-            c.muted
-        },
-    );
-    for (index, y) in [97, 192].into_iter().enumerate() {
-        let row = &v.rows[index];
-        c.label(
-            ["5 小时额度", "周额度"][index],
-            20,
-            y + 9,
-            140,
-            20,
-            14,
-            c.fg,
-        );
-        let value = if row.pro_unlimited_copy {
-            None
-        } else if index == v.selected_window && !row.stale {
-            row.remaining.map(|_| s.quota_value.value())
-        } else {
-            row.remaining
-        };
-        let text = match value {
-            _ if row.pro_unlimited_copy => "尊贵的Pro没有限制".into(),
-            Some(p) if row.stale => format!("上次 {p:.0}%"),
-            Some(p) => format!("剩余 {p:.0}%"),
-            None => "未提供".into(),
-        };
-        let color = if row.stale || value.is_none() {
-            c.muted
-        } else {
-            quota_color(value.unwrap(), c.dark)
-        };
-        c.text(
-            &text,
-            164,
-            y,
-            216,
-            38,
-            if row.pro_unlimited_copy { 17 } else { 26 },
-            color,
-            500,
-            DT_RIGHT,
-        );
-        c.fill(20, y + 48, 360, 4, c.border);
-        if let Some(p) = value {
-            c.fill(20, y + 48, (360. * p / 100.).round() as i32, 4, color);
-        }
-        c.label(
-            if row.pro_unlimited_copy {
-                ""
-            } else if value.is_some() {
-                &row.reset
-            } else {
-                "该窗口暂无有效额度"
-            },
-            20,
-            y + 62,
-            360,
-            17,
-            12,
-            c.muted,
-        );
+fn render(s: &mut State, widget: bool) -> Canvas {
+    let k = s.factor();
+    let style = &s.ui.style;
+    if widget {
+        let c = Canvas::new(scale(WIDGET_W, s.dpi), scale(BAR_H as i32, s.dpi), k);
+        surface::bar(&c, &s.data(), style, s.ui.lift);
+        return c;
     }
-    c.fill(20, 287, 360, 1, c.border);
-    let heading = if !s.notice.is_empty() {
-        s.notice.clone()
+    if let Some(c) = s.panel_cache.take() {
+        if !style.settings {
+            surface::redraw_panel_status(&c, &s.data(), style);
+        }
+        return c;
+    }
+    let pad = scale(PAD, s.dpi);
+    let c = Canvas::new(
+        scale(W as i32, s.dpi) + 2 * pad,
+        scale(H as i32, s.dpi) + 2 * pad,
+        k,
+    );
+    c.shift(pad as f32 / k, pad as f32 / k);
+    let x = if s.available {
+        (s.widget_rect.left - s.panel_bounds.left) as f32 / k
     } else {
-        "当前任务".into()
+        (W - BAR_W) * 0.5
     };
-    c.label(
-        &heading,
-        20,
-        304,
-        360,
-        22,
-        if s.notice.is_empty() { 15 } else { 12 },
-        c.fg,
-    );
-    if let Some(task) = &v.task {
-        let color = state_color(v.scene, c.dark);
-        status_icon(
-            c.dc,
-            scale(20, c.dpi),
-            scale(344, c.dpi),
-            scale(16, c.dpi),
-            v.scene,
-            color,
-        );
-        c.text(
-            task.title.as_deref().unwrap_or(&task.label),
-            44,
-            342,
-            216,
-            20,
-            12,
-            c.fg,
-            400,
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
-        c.text(
-            if v.scene == 0 {
-                "任务已开始"
+    let q = 1. - (1. - s.ui.fraction).powi(3);
+    surface::rise(&c, &s.data(), style, x, q);
+    let p = Palette::new(style.light);
+    if s.ui.drag == Drag::Peek && s.ui.fraction > 0.85 {
+        let t = s.ui.lift;
+        let xx = x + BAR_W / 2.;
+        let y = H + GAP;
+        c.rect(xx - 92., y - 22., 184., 19., 9.5, p.bg);
+        c.mid(
+            xx + 6.,
+            y - 13.,
+            11.,
+            Zh,
+            p.fg,
+            if t >= 1. {
+                "松开保持展开"
             } else {
-                SCENES[v.scene]
+                "松开收起 · 向上提起固定"
             },
-            266,
-            342,
-            114,
-            20,
-            13,
-            color,
-            400,
-            DT_RIGHT,
         );
-    } else {
-        c.label(
-            "暂无可确认的任务 · 不推断为空闲",
-            20,
-            342,
-            360,
-            20,
-            13,
-            c.muted,
+        icon(
+            &c,
+            xx - if t >= 1. { 42. } else { 68. },
+            y - 12.5,
+            13.,
+            p.brand,
+            if t >= 1. { "tick" } else { "up" },
         );
+        if t > 0. {
+            c.rect(xx - 58. * t, y - 3., 116. * t, 2., 1., p.brand);
+        }
     }
-    c.button("↗ 返回 Codex", 378, true, s.focus == 0);
+    if !style.notice.is_empty() {
+        c.rect(W / 2. - 132., -35., 264., 30., 15., p.bg);
+        c.mid(W / 2., -20., 12., Zh, p.fg, style.notice);
+    }
+    c
 }
-
-unsafe fn paint_panel(c: &Canvas, s: &State) {
-    c.rounded(
-        0,
-        0,
-        400,
-        if s.settings { PANEL_H } else { DETAIL_H },
-        16,
-        c.bg,
-        c.border,
-    );
-    if s.settings {
-        c.text("设置", 20, 16, 160, 32, 22, c.fg, 600, DT_LEFT);
-        c.text("返回", 324, 16, 56, 32, 13, c.muted, 400, DT_CENTER);
-        c.label("仅本次运行有效", 20, 62, 360, 20, 12, c.muted);
-        c.label("显示屏", 20, 104, 120, 34, 14, c.fg);
-        c.label("主屏 · 自动避让", 176, 104, 204, 34, 13, c.muted);
-        c.label("组件位置", 20, 154, 120, 34, 14, c.fg);
-        c.rounded(168, 154, 212, 34, 8, c.bg, c.border);
-        c.text("重置位置", 176, 154, 196, 34, 13, c.fg, 400, DT_CENTER);
-        c.label("外观", 20, 204, 120, 34, 14, c.fg);
-        c.rounded(168, 204, 212, 34, 8, c.bg, c.border);
-        c.text(
-            ["跟随系统", "深色", "浅色"][s.theme_mode as usize],
-            176,
-            204,
-            196,
-            34,
-            13,
-            c.fg,
-            400,
-            DT_CENTER,
-        );
-        c.label("减少动画", 20, 254, 120, 34, 14, c.fg);
-        c.rounded(168, 254, 212, 34, 8, c.bg, c.border);
-        c.text(
-            if s.system_reduced {
-                "系统已关闭动画"
-            } else if s.reduced {
-                "已开启"
-            } else {
-                "关闭"
-            },
-            176,
-            254,
-            196,
-            34,
-            13,
-            c.fg,
-            400,
-            DT_CENTER,
-        );
-        c.fill(20, 310, 360, 1, c.border);
-        for (y, label, value) in [
-            (328, "任务通知 / 声音", "暂不发送"),
-            (370, "低额度提醒", "暂不触发"),
-            if s.runtime.is_some() {
-                (412, "额度来源", "ChatGPT 兼容接口 · 非公开")
-            } else {
-                (412, "开机启动", "关闭 · 本轮不提供")
-            },
-        ] {
-            c.label(label, 20, y, 160, 30, 14, c.fg);
-            c.text(value, 176, y, 204, 30, 12, c.muted, 400, DT_RIGHT);
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    BeginPaint(hwnd, &mut ps);
+    let widget = read(|s| s.widget == hwnd);
+    let active = read(|s| {
+        if widget {
+            s.available
+        } else {
+            hwnd == s.panel && s.visible()
         }
-        c.button("退出", 472, false, s.focus == 4);
-        c.label(
-            if s.runtime.is_some() {
-                "可拖动组件；设置仅本次运行有效"
+    });
+    if active {
+        let c = edit(|s| {
+            s.paint_counts[usize::from(!widget)] += 1;
+            render(s, widget)
+        });
+        c.flush();
+        let result = submit(hwnd, &c);
+        let ok = result.is_ok();
+        let changed = edit(|s| {
+            if !widget && s.ui.fraction == 1. && s.ui.drag != Drag::Peek {
+                s.panel_cache = Some(c);
+            }
+            let last = if widget {
+                &mut s.widget_surface_ok
             } else {
-                "可拖动组件；1–9 / 0 / S 切换场景"
-            },
-            20,
-            518,
-            360,
-            18,
-            11,
-            c.muted,
-        );
-        if s.focus < 4 {
-            let y = [16, 154, 204, 254][s.focus];
-            focus_outline(
-                c,
-                if s.focus == 0 { 324 } else { 168 },
-                y,
-                if s.focus == 0 { 56 } else { 212 },
-                34,
-            );
+                &mut s.panel_surface_ok
+            };
+            last.replace(ok) != Some(ok)
+        });
+        if changed {
+            diagnose::log(format!(
+                "{} surface submitted={} error={:?}",
+                if widget { "capsule" } else { "panel" },
+                ok,
+                result.err().map(|e| e.code())
+            ));
         }
-        return;
     }
-    paint_codex_logo(c);
-    if let Some(view) = &s.live {
-        paint_live_panel(c, s, view);
-        return;
-    }
-    let stale = matches!(s.scene, 6 | 10);
-    let signed_out = s.scene == 9;
-    let status = match s.scene {
-        6 => "连接中断 · 上次额度 14:32:08",
-        8 => "任务状态未知 · 额度连接独立",
-        9 => "未登录 · 额度不可用",
-        10 => "数据过期 · 上次额度 14:32:08",
-        _ => "已连接",
-    };
-    let color = state_color(
-        if matches!(s.scene, 6 | 8 | 9 | 10) {
-            s.scene
-        } else {
-            3
-        },
-        c.dark,
-    );
-    status_icon(
-        c.dc,
-        scale(20, c.dpi),
-        scale(66, c.dpi),
-        scale(14, c.dpi),
-        if matches!(s.scene, 6 | 8 | 9 | 10) {
-            s.scene
-        } else {
-            3
-        },
-        color,
-    );
-    c.label(status, 42, 62, 338, 21, 12, color);
-    for (y, title, remaining, reset) in [
-        (97, "5 小时额度", s.quota_value.value(), "今天 15:00 重置"),
-        (192, "周额度", 40.0, "9 月 27 日 10:00 重置"),
-    ] {
-        c.label(title, 20, y + 9, 140, 20, 14, c.fg);
-        let amount = if signed_out {
-            "不可用".to_string()
-        } else if stale {
-            format!("上次 {remaining:.0}%")
-        } else {
-            format!("剩余 {remaining:.0}%")
-        };
-        let color = if stale || signed_out {
-            c.muted
-        } else {
-            quota_color(remaining, c.dark)
-        };
-        c.text(&amount, 164, y, 216, 38, 26, color, 500, DT_RIGHT);
-        c.fill(20, y + 48, 360, 4, c.border);
-        if !signed_out {
-            c.fill(
-                20,
-                y + 48,
-                (360.0 * remaining / 100.0).round() as i32,
-                4,
-                color,
-            );
-        }
-        c.label(
-            if signed_out {
-                "登录后获取额度"
-            } else {
-                reset
-            },
-            20,
-            y + 62,
-            360,
-            17,
-            12,
-            c.muted,
-        );
-    }
-    c.fill(20, 287, 360, 1, c.border);
-    c.label(
-        if s.notice.is_empty() {
-            "当前任务"
-        } else {
-            &s.notice
-        },
-        20,
-        304,
-        360,
-        22,
-        if s.notice.is_empty() { 15 } else { 12 },
-        c.fg,
-    );
-    if let Some((name, task_state)) = current_demo_task(s.scene) {
-        let color = state_color(task_state, c.dark);
-        if task_state == 0 {
-            c.text("◌", 20, 340, 16, 24, 16, color, 500, DT_CENTER);
-        } else {
-            status_icon(
-                c.dc,
-                scale(20, c.dpi),
-                scale(344, c.dpi),
-                scale(16, c.dpi),
-                task_state,
-                color,
-            );
-        }
-        c.label(name, 44, 342, 218, 20, 14, c.fg);
-        c.text(
-            SCENES[task_state],
-            266,
-            342,
-            114,
-            20,
-            13,
-            color,
-            400,
-            DT_RIGHT,
-        );
-    } else {
-        c.label(
-            if s.scene == 5 {
-                "当前没有后台任务"
-            } else {
-                "暂无可确认的任务"
-            },
-            20,
-            342,
-            360,
-            20,
-            14,
-            c.muted,
-        );
-    }
-    c.button("↗ 返回 Codex", 378, true, s.focus == 0);
+    let _ = EndPaint(hwnd, &ps);
 }
-
-fn current_demo_task(scene: usize) -> Option<(&'static str, usize)> {
-    match scene {
-        0 => Some(("额度组件 · 会话 A", 0)),
-        1 => Some(("额度组件 · 会话 A", 1)),
-        2 => Some(("文档整理 · 会话 B", 2)),
-        3 => Some(("额度组件 · 会话 A", 3)),
-        4 => Some(("测试任务 · 会话 C", 4)),
-        7 => Some(("额度组件 · 会话 A", 7)),
-        _ => None,
-    }
-}
-
-unsafe fn paint_codex_logo(c: &Canvas) {
-    // Original design PNGs decoded to straight BGRA; embed so the exe is standalone.
-    let source = if c.dark {
-        include_bytes!("assets/codex-logo-dark.bgra")
-    } else {
-        include_bytes!("assets/codex-logo-light.bgra")
-    };
-    let pixels: Vec<u32> = source
-        .chunks_exact(4)
-        .map(|p| {
-            let color = ((p[2] as u32) << 16) | ((p[1] as u32) << 8) | p[0] as u32;
-            blend(c.bg, color, p[3] as f64 / 255.0)
-        })
-        .collect();
+// GDI+ draws premultiplied BGRA into a top-down bitmap. Publish it as-is,
+// including antialiased corners and the soft popup shadow.
+unsafe fn submit(hwnd: HWND, c: &Canvas) -> windows::core::Result<()> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: 96,
-            biHeight: -96,
+            biWidth: c.w,
+            biHeight: -c.h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -2127,104 +1236,24 @@ unsafe fn paint_codex_logo(c: &Canvas) {
         },
         ..Default::default()
     };
-    let old = SetStretchBltMode(c.dc, HALFTONE);
-    let _ = SetBrushOrgEx(c.dc, 0, 0, None);
-    StretchDIBits(
-        c.dc,
-        scale(20, c.dpi),
-        scale(20, c.dpi),
-        scale(28, c.dpi),
-        scale(28, c.dpi),
-        0,
-        0,
-        96,
-        96,
-        Some(pixels.as_ptr() as *const _),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
-    SetStretchBltMode(c.dc, STRETCH_BLT_MODE(old));
-}
-unsafe fn focus_outline(c: &Canvas, x: i32, y: i32, w: i32, h: i32) {
-    let old = SelectObject(c.dc, GetStockObject(NULL_BRUSH));
-    let pen = CreatePen(PS_SOLID, 1, rgb(c.muted));
-    let p = SelectObject(c.dc, pen);
-    let r = c.rect(x, y, w, h);
-    let diameter = if w == WIDGET_W - 2 && h == 38 { 38 } else { 8 };
-    let _ = RoundRect(
-        c.dc,
-        r.left,
-        r.top,
-        r.right,
-        r.bottom,
-        scale(diameter, c.dpi),
-        scale(diameter, c.dpi),
-    );
-    SelectObject(c.dc, p);
-    SelectObject(c.dc, old);
-    let _ = DeleteObject(pen);
-}
-unsafe fn paint(hwnd: HWND) {
-    edit(|s| {
-        s.paint_counts[usize::from(hwnd != s.widget)] += 1;
-        let now = Instant::now();
-        s.quota_value.advance(now);
-        s.quota_width.advance(now);
-    });
-    let mut ps = PAINTSTRUCT::default();
-    let dc = BeginPaint(hwnd, &mut ps);
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
-    let old = SelectObject(mem, bmp);
-    read(|s| {
-        let c = Canvas {
-            dc: mem,
-            dpi: s.dpi,
-            bg: if s.dark { 0x212121 } else { 0xffffff },
-            fg: if s.dark { 0xececec } else { 0x1b1b1b },
-            muted: if s.dark { 0xa8a8a8 } else { 0x686868 },
-            border: if s.dark { 0x3a3a3a } else { 0xdadada },
-            dark: s.dark,
-        };
-        c.fill(0, 0, 400, PANEL_H, c.bg);
-        if hwnd == s.widget {
-            paint_widget(&c, s);
-        } else {
-            paint_panel(&c, s);
-        }
-    });
-    if read(|s| hwnd == s.widget) {
-        let result = present_widget_surface(
-            hwnd,
-            mem,
-            SIZE {
-                cx: rc.right,
-                cy: rc.bottom,
-            },
-        );
-        let ok = result.is_ok();
-        if read(|s| s.widget_surface_ok != Some(ok)) {
-            diagnose::log(format!(
-                "capsule surface submitted={} error={:?}",
-                ok,
-                result.err().map(|e| e.code())
-            ));
-            edit(|s| s.widget_surface_ok = Some(ok));
-        }
-    } else {
-        let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-    }
-    SelectObject(mem, old);
-    let _ = DeleteObject(bmp);
-    let _ = DeleteDC(mem);
-    let _ = EndPaint(hwnd, &ps);
+    let mut bits = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    std::ptr::copy_nonoverlapping(c.bytes.as_ptr(), bits.cast(), c.bytes.len());
+    let dc = CreateCompatibleDC(None);
+    let old = SelectObject(dc, bitmap);
+    let result = present_widget_surface(hwnd, dc, SIZE { cx: c.w, cy: c.h });
+    SelectObject(dc, old);
+    let _ = DeleteObject(bitmap);
+    let _ = DeleteDC(dc);
+    result
 }
 unsafe fn present_widget_surface(hwnd: HWND, source: HDC, size: SIZE) -> windows::core::Result<()> {
-    // Publish actual pixels to the compositor instead of relying on child-HWND
-    // WM_PAINT redirection. Window region retains the existing rounded outline.
+    let alpha = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
     UpdateLayeredWindow(
         hwnd,
         None,
@@ -2233,45 +1262,98 @@ unsafe fn present_widget_surface(hwnd: HWND, source: HDC, size: SIZE) -> windows
         source,
         Some(&POINT::default()),
         COLORREF(0),
-        None,
-        ULW_OPAQUE,
+        Some(&alpha),
+        ULW_ALPHA,
     )
 }
-unsafe fn panel_action(action: usize) {
-    if read(|s| s.settings) {
-        match action {
-            0 => {
-                edit(|s| {
-                    s.settings = false;
-                    s.focus = 0;
-                    if matches!(s.scene, 3 | 4 | 7) {
-                        s.seen = true;
-                    }
-                    if let Some(runtime) = &mut s.runtime {
-                        runtime.acknowledge();
-                    }
-                });
-            }
-            1 => {
-                edit(|s| s.preferred_x = None);
-                position();
-            }
-            2 => cycle_theme(),
-            3 => {
-                edit(|s| s.reduced = !s.reduced);
-                motion_preference_changed();
-            }
-            4 => {
-                let _ = DestroyWindow(read(|s| s.host));
-            }
-            _ => {}
-        }
-    } else if action == 0 {
-        return_to_codex();
+
+fn point(lp: LPARAM) -> POINT {
+    POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
     }
-    position_panel(read(|s| s.panel));
-    invalidate();
 }
+unsafe fn pointer(hwnd: HWND, lp: LPARAM) -> (Target, f32, f32) {
+    let mut pt = point(lp);
+    let _ = ClientToScreen(hwnd, &mut pt);
+    read(|s| {
+        let k = s.factor();
+        let id = if hwnd == s.widget {
+            if inside(pt, s.widget_rect) {
+                Target::Widget
+            } else {
+                Target::Nothing
+            }
+        } else {
+            s.ui.product_hit(
+                (pt.x - s.panel_bounds.left) as f32 / k,
+                (pt.y - s.panel_bounds.top) as f32 / k,
+                &s.data(),
+            )
+        };
+        (id, pt.x as f32 / k, pt.y as f32 / k)
+    })
+}
+fn traverse(reverse: bool) {
+    edit(|s| {
+        use Target::*;
+        let mut items = if s.ui.style.settings {
+            vec![Back, Theme(0), Theme(1), Theme(2), Reduce, Home]
+        } else {
+            vec![Refresh, Settings, Flip, Return]
+        };
+        if s.ui.style.system_reduced {
+            items.retain(|t| *t != Reduce);
+        }
+        if !s.data().switchable() {
+            items.retain(|t| *t != Flip);
+        }
+        if reverse {
+            items.reverse();
+        }
+        let index = items
+            .iter()
+            .position(|t| *t == s.ui.style.focus)
+            .map_or(0, |i| (i + 1) % items.len());
+        s.ui.style.focus = items[index];
+    });
+}
+unsafe fn key_down(hwnd: HWND, key: usize) {
+    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    let demo = read(|s| s.runtime.is_none());
+    match key {
+        27 => {
+            let was = read(|s| s.ui.open);
+            let req = input(|ui, d| ui.escape(d));
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            handle(req, Target::Nothing, was);
+        }
+        9 => {
+            traverse(shift);
+            invalidate();
+        }
+        13 | 32 => {
+            let id = read(|s| s.ui.style.focus);
+            if id != Target::Nothing {
+                activate(id);
+            }
+        }
+        37 | 39 if !read(|s| s.ui.style.settings) => {
+            input(|ui, d| ui.wheel(if key == 37 { 120 } else { -120 }, d));
+            invalidate();
+        }
+        82 => activate(Target::Refresh),
+        188 => open_settings(),
+        49..=57 if demo => scene(key - 49),
+        48 if demo => scene(9),
+        83 if demo => scene(10),
+        81 if demo => cycle_demo_quota(shift),
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if !ready() {
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2282,7 +1364,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         tray_icon::sync(
             hwnd,
             Some(&tray_icon::TrayIconData {
-                tooltip: "Codex · 右键打开设置 / 退出".into(),
+                tooltip: "智量 IntelliQ · 右键打开设置 / 退出".into(),
             }),
         );
         read(|s| s.layout.refresh());
@@ -2304,17 +1386,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         CODEX_ACTIVATED if host => {
             edit(|s| s.activation_pending = false);
             if wp.0 == 0 {
-                if !read(|s| s.open) {
+                if !read(|s| s.ui.open) {
                     toggle_panel_with_read(false);
                 }
-                edit(|s| s.notice = "无法唤起 Codex，请从任务栏打开".into());
+                edit(|s| s.ui.notice("无法唤起 Codex，请从任务栏打开"));
                 invalidate();
             }
             return LRESULT(0);
         }
         OPEN_EXISTING if host || widget => {
             position_panel(read(|s| s.panel));
-            if !read(|s| s.open) {
+            if !read(|s| s.ui.open) {
                 toggle_panel();
             } else {
                 let _ = SetForegroundWindow(read(|s| s.panel));
@@ -2325,73 +1407,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             update_live();
             return LRESULT(0);
         }
-        WM_TIMER if host && wp.0 == TIMER_SINGLE_CLICK => {
-            if let Some(deadline) = read(|s| s.click_deadline) {
-                if read(|s| s.drag.is_none()) && Instant::now() >= deadline {
-                    cancel_single_click();
-                    toggle_panel();
-                } else {
-                    schedule_single_click();
-                }
-            } else {
-                let _ = KillTimer(hwnd, TIMER_SINGLE_CLICK);
-            }
-            return LRESULT(0);
-        }
-        // Windows already applies the user's configured double-click timing.
-        // A single-click preview may have opened after 250 ms; it must not
-        // suppress a subsequent OS-recognized double click.
-        WM_LBUTTONDBLCLK if widget && !read(|s| s.moved) => {
-            cancel_single_click();
-            edit(|s| s.drag = None);
-            let _ = ReleaseCapture();
-            return_to_codex();
-            return LRESULT(0);
-        }
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => {
-            paint(hwnd);
-            return LRESULT(0);
-        }
         WM_TIMER if host && wp.0 == TIMER_ANIMATION => {
-            // KillTimer may leave an already queued message behind.
-            if !read(|s| s.frame_timer) {
+            if read(|s| s.frame_ms == 0) {
                 return LRESULT(0);
             }
-            if read(|s| s.quota_value.active() || s.quota_width.active()) {
-                edit(|s| {
-                    let now = Instant::now();
-                    s.quota_value.advance(now);
-                    s.quota_width.advance(now);
-                });
-                // Draw the endpoint too, before the final animation timer stops.
-                invalidate();
+            let (was, pending, now) =
+                read(|s| (s.ui.open, s.ui.pending(), s.start.elapsed().as_secs_f32()));
+            let req = input(|ui, d| ui.tick(now, d));
+            if req != Request::None {
+                handle(req, Target::Nothing, was);
+            } else {
+                redraw(!pending);
             }
-            if read(|s| s.panel_motion.active()) {
-                edit(|s| s.panel_motion.advance(Instant::now()));
-                apply_panel_motion();
-            }
-            if read(|s| {
-                (capsule_scene(s.scene, s.seen).is_some() || quota_effect_active(s))
-                    && s.available
-                    && !s.reduced
-                    && !s.system_reduced
-            }) {
-                let widget = read(|s| s.widget);
-                if IsWindow(widget).as_bool() {
-                    let _ = InvalidateRect(widget, None, false);
-                }
-            }
-            sync_animation_timers();
-            return LRESULT(0);
-        }
-        WM_TIMER if host && wp.0 == TIMER_WORK_WAKE => {
-            if !read(|s| s.wake_timer) {
-                return LRESULT(0);
-            }
-            let _ = KillTimer(hwnd, TIMER_WORK_WAKE);
-            edit(|s| s.wake_timer = false);
-            sync_animation_timers();
             return LRESULT(0);
         }
         WM_TIMER if host && wp.0 == TIMER_LAYOUT_RETRY => {
@@ -2402,6 +1429,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_TIMER if host && wp.0 == TIMER_LAYOUT => {
+            ensure_tray();
             if !read(|s| s.menu_open) {
                 edit(|s| s.layout_retries = 0);
                 read(|s| s.layout.refresh());
@@ -2415,160 +1443,125 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             diagnose::log(read(|s| {
                 format!(
-                    "demo idle-check frame_timer={} wake_timer={} paints={:?}",
-                    s.frame_timer, s.wake_timer, s.paint_counts
+                    "idle-check frame_ms={} paints={:?}",
+                    s.frame_ms, s.paint_counts
                 )
             }));
             return LRESULT(0);
         }
         WM_TIMER if host && wp.0 == TIMER_DISMISS => {
             // Check outside clicks even on non-activating taskbar/system surfaces.
-            if read(|s| s.open && !s.menu_open) && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 {
+            if read(|s| s.ui.open && !s.menu_open && s.ui.drag == Drag::Idle)
+                && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+            {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let p = native::get_window_rect_safe(read(|s| s.panel)).unwrap_or_default();
-                if !inside(pt, p) && !inside(pt, read(|s| s.widget_rect)) {
+                if !read(|s| inside(pt, s.panel_bounds) || s.available && inside(pt, s.widget_rect))
+                {
                     close_panel();
                 }
             }
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if widget => {
-            cancel_single_click();
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            edit(|s| {
-                s.drag = Some((pt, s.widget_rect.left));
-                s.moved = false;
-                s.click_deadline = Some(
-                    Instant::now()
-                        + Duration::from_millis(
-                            GetDoubleClickTime().min(DOUBLE_CLICK_LIMIT_MS) as u64
-                        ),
-                );
-            });
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            paint(hwnd);
+            return LRESULT(0);
+        }
+        WM_NCHITTEST if !host && !widget && !read(|s| inside(point(lp), s.panel_bounds)) => {
+            return LRESULT(HTTRANSPARENT as isize)
+        }
+        WM_SETCURSOR if !host && read(|s| s.ui.style.hover != Target::Nothing) => {
+            SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
+            return LRESULT(1);
+        }
+        WM_LBUTTONDOWN if !host => {
+            let (id, x, y) = pointer(hwnd, lp);
+            clock();
+            if widget {
+                edit(|s| s.ui.offset = s.widget_rect.left as f32 / s.factor());
+            }
+            edit(|s| s.ui.down(id, x, y));
             let _ = SetCapture(hwnd);
+            invalidate();
             return LRESULT(0);
         }
-        WM_MOUSEMOVE if widget => {
-            if let Some((start, origin)) = read(|s| s.drag) {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                if (pt.x - start.x).abs() > read(|s| scale(4, s.dpi)) || read(|s| s.moved) {
-                    cancel_single_click();
-                    let chosen = read(|s| {
-                        choose_x(
-                            &s.gaps,
-                            scale(WIDGET_W, s.dpi),
-                            Some(origin + pt.x - start.x),
-                        )
-                    });
-                    if let Some(x) = chosen {
-                        let (y, w, h) = edit(|s| {
-                            s.moved = true;
-                            s.preferred_x = Some(x);
-                            s.widget_rect.left = x;
-                            s.widget_rect.right = x + scale(WIDGET_W, s.dpi);
-                            (s.widget_rect.top, scale(WIDGET_W, s.dpi), scale(40, s.dpi))
-                        });
-                        move_taskbar_widget(
-                            hwnd,
-                            RECT {
-                                left: x,
-                                top: y,
-                                right: x + w,
-                                bottom: y + h,
-                            },
-                            false,
-                        );
-                        if read(|s| s.open) {
-                            position_panel(read(|s| s.panel));
-                        }
-                    }
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_LBUTTONUP if widget => {
-            let click = edit(|s| {
-                let click = s.drag.is_some() && !s.moved;
-                s.drag = None;
-                click
-            });
-            let _ = ReleaseCapture();
-            if click {
-                schedule_single_click();
-            }
-            return LRESULT(0);
-        }
-        WM_CAPTURECHANGED if widget => {
-            edit(|s| s.drag = None);
-        }
-        WM_LBUTTONUP => {
-            if !read(|s| s.open) {
-                return LRESULT(0);
-            }
-            let dpi = read(|s| s.dpi);
-            let x = (lp.0 as u16 as i16 as i32) * 96 / dpi as i32;
-            let y = ((lp.0 >> 16) as u16 as i16 as i32) * 96 / dpi as i32;
-            let action = if read(|s| s.settings) {
-                if x >= 324 && (16..50).contains(&y) {
-                    Some(0)
-                } else if x >= 168 && (154..188).contains(&y) {
-                    Some(1)
-                } else if x >= 168 && (204..238).contains(&y) {
-                    Some(2)
-                } else if x >= 168 && (254..288).contains(&y) {
-                    Some(3)
-                } else if (20..380).contains(&x) && (472..508).contains(&y) {
-                    Some(4)
-                } else {
-                    None
-                }
-            } else if (20..380).contains(&x) && (378..414).contains(&y) {
-                Some(0)
-            } else {
-                None
+        WM_MOUSEMOVE if !host => {
+            let (id, x, y) = pointer(hwnd, lp);
+            let mut tr = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                ..Default::default()
             };
-            if let Some(a) = action {
-                edit(|s| s.focus = a);
-                panel_action(a);
+            let _ = TrackMouseEvent(&mut tr);
+            let (moving, changed) = edit(|s| {
+                let previous = (s.ui.drag, s.ui.lift, s.ui.style.hover);
+                s.ui.style.hover = id;
+                s.ui.motion(x, y, f32::MAX);
+                let moving = s.ui.drag == Drag::Move;
+                if moving {
+                    s.preferred_x = Some((s.ui.offset * s.factor()).round() as i32);
+                }
+                (moving, previous != (s.ui.drag, s.ui.lift, s.ui.style.hover))
+            });
+            if moving {
+                position();
+            }
+            if changed {
+                invalidate();
             }
             return LRESULT(0);
         }
-        WM_RBUTTONUP => {
-            cancel_single_click();
-            context_menu(hwnd, false);
+        WM_MOUSELEAVE if !host => {
+            if read(|s| s.ui.style.hover != Target::Nothing) {
+                edit(|s| s.ui.style.hover = Target::Nothing);
+                invalidate();
+            }
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
-            cancel_single_click();
-            match wp.0 as u16 {
-                0x31..=0x39 => scene(wp.0 - 0x31),
-                0x30 => scene(9),
-                0x53 => scene(10),
-                0x51 => cycle_demo_quota(GetKeyState(VK_SHIFT.0 as i32) < 0),
-                0x1b => close_panel(),
-                0x09 => {
-                    edit(|s| {
-                        let count = if s.settings { 5 } else { 1 };
-                        s.focus = if GetKeyState(VK_SHIFT.0 as i32) < 0 {
-                            (s.focus + count - 1) % count
-                        } else {
-                            (s.focus + 1) % count
-                        };
-                    });
-                    invalidate();
-                }
-                0x0d | 0x20 => {
-                    if widget {
-                        toggle_panel();
-                    } else {
-                        panel_action(read(|s| s.focus));
-                    }
-                }
-                _ => {}
+        WM_LBUTTONUP if !host => {
+            let (id, x, y) = pointer(hwnd, lp);
+            // A fast lift can release before the final coalesced mouse move arrives.
+            if widget && read(|s| matches!(s.ui.drag, Drag::Start | Drag::Peek)) {
+                edit(|s| s.ui.motion(x, y, f32::MAX));
             }
+            let (was, press, moving) =
+                read(|s| (s.ui.open, s.ui.style.press, s.ui.drag == Drag::Move));
+            clock();
+            let req = input(|ui, d| ui.up(id, d));
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            if moving {
+                persist_settings();
+            }
+            let target = if id == press && !moving {
+                id
+            } else {
+                Target::Nothing
+            };
+            handle(req, target, was);
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if !host => {
+            if read(|s| s.ui.style.press != Target::Nothing || s.ui.drag != Drag::Idle) {
+                edit(|s| s.ui.cancel());
+                invalidate();
+            }
+        }
+        WM_MOUSEWHEEL if !host => {
+            clock();
+            input(|ui, d| ui.wheel((wp.0 >> 16) as i16 as i32, d));
+            invalidate();
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP if widget => {
+            open_settings();
+            return LRESULT(0);
+        }
+        WM_KEYDOWN if !host => {
+            key_down(hwnd, wp.0);
             return LRESULT(0);
         }
         WM_ACTIVATE
@@ -2587,14 +1580,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             invalidate();
         }
         WM_SETTINGCHANGE => {
+            let system = motion_disabled();
+            let light = !theme::is_dark_mode();
             edit(|s| {
-                s.system_reduced = motion_disabled();
-                if s.theme_mode == 0 {
-                    s.dark = theme::is_dark_mode();
+                s.ui.style.system_reduced = system;
+                if s.ui.style.theme == 0 {
+                    s.ui.style.light = light;
                 }
             });
             read(|s| s.layout.refresh());
-            motion_preference_changed();
+            invalidate();
+        }
+        WM_POWERBROADCAST if host => {
+            if wp.0 == 4 {
+                close_panel();
+                edit(|s| {
+                    s.suspended = true;
+                    s.available = false;
+                    s.layout.latest = None;
+                });
+                let _ = ShowWindow(read(|s| s.widget), SW_HIDE);
+                sync_animation_timers();
+                diagnose::log("power suspend");
+            } else if matches!(wp.0, 7 | 18) {
+                edit(|s| s.suspended = false);
+                read(|s| {
+                    s.layout.refresh();
+                    if let Some(r) = &s.runtime {
+                        r.refresh();
+                    }
+                });
+                update_live();
+                diagnose::log("power resume refresh_requested");
+            }
+            return LRESULT(1);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             read(|s| s.layout.refresh());
@@ -2622,18 +1641,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             edit(|s| {
                 s.widget = HWND::default();
                 s.available = false;
-                s.drag = None;
-                s.click_deadline = None;
+                s.ui.cancel();
             });
-            cancel_single_click();
+
             sync_animation_timers();
             diagnose::log("taskbar widget destroyed; awaiting reattach");
             return LRESULT(0);
         }
         WM_DESTROY if host => {
             HOST_WINDOW.store(0, Ordering::Relaxed);
-            let _ = KillTimer(hwnd, TIMER_LAYOUT);
-            let _ = KillTimer(hwnd, TIMER_LAYOUT_RETRY);
+            persist_settings();
+            for id in [
+                TIMER_LAYOUT,
+                TIMER_LAYOUT_RETRY,
+                TIMER_ANIMATION,
+                TIMER_DATA,
+                TIMER_DISMISS,
+            ] {
+                let _ = KillTimer(hwnd, id);
+            }
+            diagnose::log("lifecycle normal_exit timers_stopped sources_cancelled");
             edit(|s| {
                 s.runtime.take();
             });
@@ -2658,19 +1685,19 @@ pub fn run(args: &[String]) {
     let is_demo = args.iter().any(|a| a == "--demo");
     unsafe {
         let class = if is_demo {
-            w!("CodexUsageDemo")
+            w!("IntelliQDemo")
         } else {
-            w!("CodexUsageProduction")
+            w!("IntelliQProduction")
         };
         let title = if is_demo {
-            w!("Codex · 模拟任务")
+            w!("智量 IntelliQ · 模拟任务")
         } else {
-            w!("Codex · 真实数据")
+            w!("智量 IntelliQ · 真实数据")
         };
         let host_title = if is_demo {
-            w!("Codex · 演示控制")
+            w!("智量 IntelliQ · 演示控制")
         } else {
-            w!("Codex · 运行控制")
+            w!("智量 IntelliQ · 运行控制")
         };
         if let Ok(existing) = FindWindowW(class, host_title).or_else(|_| FindWindowW(class, title))
         {
@@ -2690,9 +1717,9 @@ pub fn run(args: &[String]) {
             None,
             false,
             if is_demo {
-                w!("Local\\CodexUsageDesignDemo")
+                w!("Local\\IntelliQDemo")
             } else {
-                w!("Local\\CodexUsageProduction")
+                w!("Local\\IntelliQProduction")
             },
         ) else {
             return;
@@ -2701,9 +1728,9 @@ pub fn run(args: &[String]) {
             let _ = CloseHandle(mutex);
             return;
         }
+        let _engine = Engine::start();
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
-            style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: instance.into(),
             lpszClassName: class,
@@ -2731,23 +1758,21 @@ pub fn run(args: &[String]) {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class,
             if is_demo {
-                w!("Codex · 演示详情")
+                w!("智量 IntelliQ · 演示详情")
             } else {
-                w!("Codex · 详情")
+                w!("智量 IntelliQ · 详情")
             },
             WS_POPUP,
             0,
             0,
-            400,
-            PANEL_H,
+            W as i32,
+            H as i32,
             None, // A hidden taskbar widget must not hide the fallback details window.
             None,
             instance,
             None,
         )
-        .expect("create demo panel");
-        round_window(panel, 400, PANEL_H, 32);
-        let _ = SetLayeredWindowAttributes(panel, COLORREF(0), 0, LWA_ALPHA);
+        .expect("create details panel");
         let selected = if is_demo {
             args.windows(2)
                 .find(|a| a[0] == "--scene")
@@ -2756,6 +1781,19 @@ pub fn run(args: &[String]) {
         } else {
             8
         };
+        let (saved, settings_writable) = crate::settings::load(&crate::settings::path(is_demo));
+        let mut ui = Input::new();
+        ui.open = false;
+        ui.fraction = 0.;
+        ui.style.theme = saved.theme;
+        ui.style.light = match saved.theme {
+            1 => false,
+            2 => true,
+            _ => !theme::is_dark_mode(),
+        };
+        ui.style.reduced = saved.reduced || args.iter().any(|a| a == "--reduced-motion");
+        ui.style.system_reduced = motion_disabled();
+        ui.double_delay = GetDoubleClickTime().min(DOUBLE_CLICK_LIMIT_MS) as f32 / 1000.;
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 host,
@@ -2771,40 +1809,27 @@ pub fn run(args: &[String]) {
                 } else {
                     Some(crate::production::initial_view())
                 },
-                dpi: 96,
-                dark: theme::is_dark_mode(),
-                theme_mode: 0,
+                dpi: GetDpiForSystem().max(96),
+                ui,
+                settings_writable,
+                tray_only: args.iter().any(|a| a == "--tray-only"),
+                suspended: false,
                 scene: selected,
                 quota_index: 0,
-                quota_value: ValueMotion::new(
-                    if is_demo { DEMO_QUOTAS[0] } else { 0. },
-                    Instant::now(),
-                ),
-                quota_width: ValueMotion::new(
-                    quota_bar_width(if is_demo { DEMO_QUOTAS[0] } else { 0. }) as f64,
-                    Instant::now(),
-                ),
                 seen: false,
                 start: Instant::now(),
-                event_time: clock_text(),
-                open: false,
-                settings: false,
-                reduced: args.iter().any(|a| a == "--reduced-motion"),
-                system_reduced: motion_disabled(),
-                drag: None,
-                moved: false,
-                click_deadline: None,
-                preferred_x: None,
+                preferred_x: saved.preferred_x,
                 widget_rect: RECT::default(),
                 taskbar: RECT::default(),
                 gaps: Vec::new(),
-                panel_motion: PanelMotion::new(Instant::now()),
-                frame_timer: false,
-                wake_timer: false,
+                panel_bounds: RECT::default(),
+                panel_cache: None,
+                frame_ms: 0,
+                dismiss_timer: false,
                 paint_counts: [0, 0],
                 widget_surface_ok: None,
-                focus: 0,
-                notice: String::new(),
+                panel_surface_ok: None,
+
                 available: false,
                 menu_open: false,
                 layout_retries: 0,
@@ -2812,18 +1837,19 @@ pub fn run(args: &[String]) {
                 positioning: false,
                 layout: LayoutProbe::start(host),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                tray_ready: None,
             })
         });
         HOST_WINDOW.store(host.0 as isize, Ordering::Relaxed);
         tray_icon::sync(
             host,
             Some(&tray_icon::TrayIconData {
-                tooltip: "Codex · 右键打开设置 / 退出".into(),
+                tooltip: "智量 IntelliQ · 右键打开设置 / 退出".into(),
             }),
         );
         if !is_demo {
             update_live();
-            SetTimer(host, TIMER_DATA, 250, None);
+            SetTimer(host, TIMER_DATA, 500, None);
         }
         read(|s| s.layout.refresh());
         diagnose::log(read(|s| {
@@ -2849,6 +1875,205 @@ pub fn run(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test]
+    fn export_review_frames() {
+        let Some(root) = std::env::var_os("INTELLIQ_TEST_FRAMES") else {
+            return;
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        let _engine = Engine::start();
+        for dpi in [100, 125, 150, 200] {
+            let k = dpi as f32 / 100.;
+            for (j, mode) in ["dark", "light"].iter().enumerate() {
+                let style = crate::intelliq::model::Style {
+                    light: j == 1,
+                    time: 0.58,
+                    turn: j as f32,
+                    ..Default::default()
+                };
+                let data = fixture(j, false);
+                for (piece, w, h) in [("bar", BAR_W, BAR_H), ("panel", W, H)] {
+                    let c = Canvas::new((w * k).round() as i32, (h * k).round() as i32, k);
+                    if piece == "bar" {
+                        surface::bar(&c, &data, &style, 0.);
+                    } else {
+                        surface::panel(&c, &data, &style);
+                    }
+                    c.png(
+                        std::path::Path::new(&root)
+                            .join(format!("{mode}-{dpi}-{piece}.png"))
+                            .to_str()
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires a running formal monitor and Explorer tray registration"]
+    fn live_tray_registered_after_shell_restart() {
+        use super::*;
+        use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+        unsafe {
+            let host =
+                FindWindowW(w!("IntelliQProduction"), w!("智量 IntelliQ · 运行控制")).unwrap();
+            let identifier = NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: host,
+                uID: 1,
+                ..Default::default()
+            };
+            let rect = Shell_NotifyIconGetRect(&identifier)
+                .expect("Explorer must know the tray icon after restart");
+            assert!(rect.right > rect.left && rect.bottom > rect.top);
+            println!("explorer_tray_registration=true nonempty_icon_bounds=true");
+        }
+    }
+
+    #[test]
+    #[ignore = "temporarily toggles the actual Windows taskbar auto-hide setting, then restores it"]
+    fn live_autohide_tray_fallback() {
+        use super::*;
+        use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    let mut data = APPBARDATA {
+                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                        lParam: LPARAM(self.0 as isize),
+                        ..Default::default()
+                    };
+                    SHAppBarMessage(ABM_SETSTATE, &mut data);
+                }
+            }
+        }
+        unsafe {
+            let host =
+                FindWindowW(w!("IntelliQProduction"), w!("智量 IntelliQ · 运行控制")).unwrap();
+            let bar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap();
+            let widget = FindWindowExW(
+                bar,
+                None,
+                w!("IntelliQProduction"),
+                w!("智量 IntelliQ · 真实数据"),
+            )
+            .unwrap();
+            let mut data = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                ..Default::default()
+            };
+            let original = SHAppBarMessage(ABM_GETSTATE, &mut data);
+            assert_eq!(
+                original & 1,
+                0,
+                "this test requires auto-hide initially disabled"
+            );
+            let restore = Restore(original);
+            data.lParam = LPARAM((original | 1) as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut data);
+            std::thread::sleep(Duration::from_secs(6));
+            assert_ne!(SHAppBarMessage(ABM_GETSTATE, &mut data) & 1, 0);
+            assert!(
+                !IsWindowVisible(widget).as_bool(),
+                "auto-hide must use tray fallback"
+            );
+            PostMessageW(host, OPEN_EXISTING, WPARAM(0), LPARAM(0)).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            let panel = FindWindowW(w!("IntelliQProduction"), w!("智量 IntelliQ · 详情")).unwrap();
+            assert!(IsWindowVisible(panel).as_bool());
+            assert_eq!(
+                GetWindowLongPtrW(panel, GWL_EXSTYLE) & WS_EX_APPWINDOW.0 as isize,
+                0
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(
+                MonitorFromWindow(panel, MONITOR_DEFAULTTOPRIMARY),
+                &mut info,
+            )
+            .ok()
+            .unwrap();
+            let rect = native::get_window_rect_safe(panel).unwrap();
+            assert!(
+                rect.left >= info.rcWork.left
+                    && rect.right <= info.rcWork.right
+                    && rect.top >= info.rcWork.top
+                    && rect.bottom <= info.rcWork.bottom
+            );
+            PostMessageW(panel, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            drop(restore);
+            std::thread::sleep(Duration::from_secs(5));
+            assert_eq!(SHAppBarMessage(ABM_GETSTATE, &mut data), original);
+            assert!(IsWindowVisible(widget).as_bool());
+            println!("actual_autohide_fallback=true details_in_work_area=true no_taskbar_app_icon=true setting_restored=true");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a running monitor; synthetic power/display messages, not physical sleep or DPI change"]
+    fn live_power_and_display_recovery() {
+        use super::*;
+        unsafe {
+            let host =
+                FindWindowW(w!("IntelliQProduction"), w!("智量 IntelliQ · 运行控制")).unwrap();
+            let bar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap();
+            let widget = FindWindowExW(
+                bar,
+                None,
+                w!("IntelliQProduction"),
+                w!("智量 IntelliQ · 真实数据"),
+            )
+            .unwrap();
+            let send = |message, value| {
+                assert_ne!(
+                    SendMessageTimeoutW(
+                        host,
+                        message,
+                        WPARAM(value),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        1000,
+                        None
+                    )
+                    .0,
+                    0
+                );
+            };
+            send(WM_POWERBROADCAST, 4);
+            std::thread::sleep(Duration::from_secs(3));
+            let stayed_hidden = !IsWindowVisible(widget).as_bool();
+            // Always resume even when the assertion is about to fail.
+            send(WM_POWERBROADCAST, 18);
+            send(WM_DISPLAYCHANGE, 0);
+            let suggested = native::get_window_rect_safe(widget).unwrap();
+            let dpi = GetDpiForWindow(widget) as usize;
+            assert_ne!(
+                SendMessageTimeoutW(
+                    host,
+                    WM_DPICHANGED,
+                    WPARAM(dpi | (dpi << 16)),
+                    LPARAM(&suggested as *const RECT as isize),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    None
+                )
+                .0,
+                0
+            );
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(
+                stayed_hidden,
+                "layout polling must not unhide a suspended widget"
+            );
+            assert!(IsWindowVisible(widget).as_bool());
+            send(WM_NULL, 0);
+            println!("synthetic_suspend_hidden=true resume_visible=true display_notifications_responsive=true dpi={}", GetDpiForWindow(widget));
+        }
+    }
     #[test]
     #[ignore = "creates temporary native windows to verify taskbar child layering"]
     fn native_widget_follows_taskbar_without_topmost_fighting() {
@@ -2879,10 +2104,17 @@ mod tests {
                 0
             );
             let mut owned = Windows(vec![]);
-            for _ in 0..4 {
+            for index in 0..4 {
+                // Model an already topmost Explorer taskbar. Its embedded child
+                // must remain non-topmost even when the parent is raised.
+                let layer = if index == 0 || index == 2 {
+                    WS_EX_TOPMOST
+                } else {
+                    WINDOW_EX_STYLE(0)
+                };
                 owned.0.push(
                     CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | layer,
                         class,
                         w!("Embedding regression"),
                         WS_POPUP,
@@ -2928,20 +2160,22 @@ mod tests {
             SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
             let screen = GetDC(None);
             let surface = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, 80, 32);
-            let previous_bitmap = SelectObject(surface, bitmap);
-            let brush = CreateSolidBrush(rgb(0x336699));
-            FillRect(
-                surface,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: 80,
-                    bottom: 32,
+            let mut pixels = std::ptr::null_mut();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 80,
+                    biHeight: -32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
                 },
-                brush,
-            );
-            let _ = DeleteObject(brush);
+                ..Default::default()
+            };
+            let bitmap =
+                CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
+            std::ptr::write_bytes(pixels as *mut u8, 255, 80 * 32 * 4);
+            let previous_bitmap = SelectObject(surface, bitmap);
             let size = SIZE { cx: 80, cy: 32 };
             present_widget_surface(widget, surface, size).unwrap();
             // Mixing the former attributes-based redirection with explicit
@@ -2996,16 +2230,19 @@ mod tests {
         use super::*;
         unsafe {
             let bar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap();
-            let demo = FindWindowW(w!("CodexUsageDemo"), w!("Codex · 演示控制")).is_ok();
+            // Prefer the production instance; a parallel tray-only demo has no
+            // attached child and must not redirect this formal-mode regression.
+            let demo =
+                FindWindowW(w!("IntelliQProduction"), w!("智量 IntelliQ · 运行控制")).is_err();
             let class = if demo {
-                w!("CodexUsageDemo")
+                w!("IntelliQDemo")
             } else {
-                w!("CodexUsageProduction")
+                w!("IntelliQProduction")
             };
             let title = if demo {
-                w!("Codex · 模拟任务")
+                w!("智量 IntelliQ · 模拟任务")
             } else {
-                w!("Codex · 真实数据")
+                w!("智量 IntelliQ · 真实数据")
             };
             let widget = FindWindowExW(bar, None, class, title).unwrap();
             assert!(IsWindowVisible(widget).as_bool());
@@ -3017,13 +2254,26 @@ mod tests {
             let host = FindWindowW(
                 class,
                 if demo {
-                    w!("Codex · 演示控制")
+                    w!("智量 IntelliQ · 演示控制")
                 } else {
-                    w!("Codex · 运行控制")
+                    w!("智量 IntelliQ · 运行控制")
                 },
             )
             .unwrap();
             let rect = native::get_window_rect_safe(widget).unwrap();
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (_, verified_gaps, dpi) = taskbar_space().expect("live taskbar safe-space probe");
+            assert!(
+                verified_gaps
+                    .iter()
+                    .any(|&(a, b)| rect.left >= a && rect.right <= b),
+                "live widget must fit entirely inside a freshly verified safe gap"
+            );
+            CoUninitialize();
+            println!(
+                "live_safe_gap=true dpi={dpi} widget_width={}",
+                rect.right - rect.left
+            );
             assert_eq!(
                 WindowFromPoint(POINT {
                     x: (rect.left + rect.right) / 2,
@@ -3137,160 +2387,6 @@ mod tests {
         }
     }
     #[test]
-    fn empty_pro_reset_label_is_safe_to_paint() {
-        use super::*;
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            assert!(!dc.is_invalid());
-            let canvas = Canvas {
-                dc,
-                dpi: 96,
-                bg: 0,
-                fg: 0xffffff,
-                muted: 0x888888,
-                border: 0x444444,
-                dark: true,
-            };
-            canvas.label("", 20, 159, 360, 17, 12, canvas.muted);
-            canvas.label("尊贵的Pro没有限制", 164, 97, 216, 38, 17, canvas.muted);
-            let _ = DeleteDC(dc);
-        }
-    }
-    #[test]
-    fn narrow_quota_fill_keeps_full_height_and_fixed_left_edge() {
-        for width in 0..=110 {
-            let (x, y, w, h) = super::quota_fill_geometry(width);
-            assert!(x >= 114 && y >= 10 && x + w <= 224 && y + h <= 30);
-            assert_eq!((x, y, h), (114, 10, 20));
-            assert_eq!(w, width);
-        }
-    }
-    #[test]
-    fn quota_flow_only_runs_for_visible_nonempty_quota_with_motion_enabled() {
-        use super::quota_effect_visible;
-        assert!(quota_effect_visible(5, false, 1., 72., true));
-        assert!(quota_effect_visible(0, false, 8., 72., true));
-        assert!(!quota_effect_visible(0, false, 2., 72., true));
-        assert!(!quota_effect_visible(1, false, 8., 72., true));
-        assert!(!quota_effect_visible(5, false, 8., 0., true));
-        assert!(!quota_effect_visible(5, false, 8., 72., false));
-    }
-    #[test]
-    fn compact_quota_preserves_zero_and_proportional_low_quota_widths() {
-        use super::*;
-        assert_eq!(quota_bar_width(0.), 0);
-        assert_eq!(quota_bar_width(1.), 1);
-        assert_eq!(quota_bar_width(5.), 6);
-        assert_eq!(quota_bar_width(20.), 22);
-        assert_eq!(quota_bar_width(72.), 79);
-        assert_eq!(quota_bar_width(100.), 110);
-        assert_eq!(quota_bar_color(72., true), 0x4f805f);
-        assert_eq!(quota_bar_color(72., false), 0xa5cba4);
-        assert_eq!(quota_bar_color(0., true), 0x8b4541);
-        for p in 0..=100 {
-            assert!((0..=110).contains(&quota_bar_width(p as f64)));
-        }
-    }
-    #[test]
-    fn current_task_matches_capsule_and_connection_errors_do_not_invent_tasks() {
-        for scene in [0, 1, 2, 3, 4, 7] {
-            assert_eq!(super::current_demo_task(scene).unwrap().1, scene);
-        }
-        for scene in [5, 6, 8, 9, 10] {
-            assert!(super::current_demo_task(scene).is_none());
-        }
-        assert_eq!(super::current_demo_task(1).unwrap().0, "额度组件 · 会话 A");
-        assert_eq!(super::current_demo_task(2).unwrap().0, "文档整理 · 会话 B");
-    }
-    use super::*;
-    #[test]
-    fn all_unread_states_retain_status_identity() {
-        for scene in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10] {
-            assert_eq!(capsule_scene(scene, false), Some(scene));
-        }
-        assert_eq!(capsule_scene(5, false), None);
-    }
-    #[test]
-    fn only_result_reminders_clear_when_viewed() {
-        for scene in [3, 4, 7] {
-            assert_eq!(capsule_scene(scene, true), None);
-        }
-        for scene in [1, 2, 6, 8, 9, 10] {
-            assert_eq!(capsule_scene(scene, true), Some(scene));
-        }
-    }
-    #[test]
-    fn unknown_alternates_like_running_without_acknowledging_or_inventing_quota() {
-        for seen in [false, true] {
-            for seconds in [0., 5.9, 6.1, 6.2, 8., 11.1, 11.3, 11.4, 22.8] {
-                assert_eq!(
-                    widget_opacity(8, seen, seconds, false),
-                    work_opacity(seconds, false)
-                );
-                assert_eq!(
-                    widget_schedule(8, seen, seconds, true),
-                    work_schedule(seconds, true)
-                );
-                assert_eq!(widget_opacity(8, seen, seconds, true), 1.0);
-                assert_eq!(widget_schedule(8, seen, seconds, false), WorkSchedule::Idle);
-                assert_eq!(capsule_scene(8, seen), Some(8));
-            }
-        }
-        assert_eq!(widget_opacity(8, false, 8., false), 0.);
-        assert!(quota_effect_visible(8, false, 8., 87., true));
-        assert!(!quota_effect_visible(8, false, 2., 87., true));
-        assert!(!quota_effect_visible(8, false, 8., 0., true));
-    }
-    #[test]
-    fn unread_completion_alternates_and_stops_after_viewing_or_reduced_motion() {
-        for seconds in [0.0, 1.0, 2.9, 3.0, 4.5, 5.9, 6.0] {
-            assert_eq!(
-                widget_opacity(3, false, seconds, false),
-                widget_opacity(0, false, seconds, false)
-            );
-            assert_eq!(
-                widget_schedule(3, false, seconds, true),
-                widget_schedule(0, false, seconds, true)
-            );
-            assert_eq!(widget_opacity(3, true, seconds, false), 0.0);
-            assert_eq!(widget_schedule(3, true, seconds, true), WorkSchedule::Idle);
-            assert_eq!(widget_opacity(3, false, seconds, true), 1.0);
-            assert_eq!(
-                widget_schedule(3, false, seconds, false),
-                WorkSchedule::Idle
-            );
-        }
-    }
-    #[test]
-    fn status_pulses_never_rotate_into_quota() {
-        for scene in [1, 2, 4, 6, 7, 9, 10] {
-            for time in [0.0, 1.0, 3.5, 5.9, 21.0] {
-                assert_eq!(
-                    widget_schedule(scene, false, time, true),
-                    WorkSchedule::Frames
-                );
-                assert_eq!(
-                    widget_schedule(scene, false, time, false),
-                    WorkSchedule::Idle
-                );
-            }
-        }
-        assert!(matches!(
-            widget_schedule(0, false, 8.0, true),
-            WorkSchedule::WakeAfter(_)
-        ));
-        assert_eq!(widget_schedule(5, false, 1.0, true), WorkSchedule::Idle);
-        assert_eq!(widget_schedule(3, true, 1.0, true), WorkSchedule::Idle);
-    }
-    #[test]
-    fn status_palette_matches_september_24_design() {
-        assert_eq!(state_color(1, true), 0xe5c18d);
-        assert_eq!(state_color(2, false), 0x71519b);
-        assert_eq!(state_color(6, true), 0xe4b58e);
-        assert_ne!(state_color(6, true), state_color(4, true));
-        assert_eq!(glow(1.0, true), 0.0);
-    }
-    #[test]
     fn identifies_codex_package_without_matching_chatgpt() {
         assert!(is_codex_path(
             r"C:\Program Files\WindowsApps\OpenAI.Codex_26.915_x64__abc\app\ChatGPT.exe"
@@ -3320,20 +2416,5 @@ mod tests {
     #[test]
     fn negative_coordinates_and_scaled_widget() {
         assert_eq!(choose_x(&[(-1800, -900)], 420, Some(-950)), Some(-1320));
-    }
-    #[test]
-    fn colors_interpolate_and_clamp() {
-        assert_eq!(quota_color(72., true), 0x96c189);
-        assert_eq!(quota_color(72., false), 0x4d7536);
-        assert_eq!(quota_color(-1., true), 0xea786c);
-        assert_eq!(quota_color(120., true), 0x7bc89f);
-    }
-    #[test]
-    fn animation_timing_and_reduced_motion() {
-        assert_eq!(work_opacity(0., false), 1.);
-        assert!((work_opacity(6.1, false) - 0.5).abs() < 0.0001);
-        assert_eq!(work_opacity(6.2, false), 0.);
-        assert_eq!(work_opacity(4., true), 1.);
-        assert_eq!(work_opacity(11.4, false), 1.);
     }
 }

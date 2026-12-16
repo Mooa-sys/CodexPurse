@@ -6,6 +6,8 @@ param(
     [switch]$NoLaunch
 )
 
+throw 'IntelliQ portable edition. Legacy script disabled. Extract the verified portable ZIP into a new folder. No upstream downloads allowed.'
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

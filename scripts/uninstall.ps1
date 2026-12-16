@@ -4,6 +4,8 @@ param(
     [switch]$Quiet
 )
 
+throw 'IntelliQ portable edition. Legacy script disabled. Exit the portable app and remove only its extracted folder.'
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 

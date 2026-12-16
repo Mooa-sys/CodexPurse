@@ -99,7 +99,7 @@ fn copy_wide<const N: usize>(s: &str, buf: &mut [u16; N]) {
     buf[len] = 0;
 }
 
-fn add(hwnd: HWND, tooltip: &str) {
+fn add(hwnd: HWND, tooltip: &str) -> bool {
     let hicon = create_icon();
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -110,10 +110,26 @@ fn add(hwnd: HWND, tooltip: &str) {
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = hicon;
         copy_wide(tooltip, &mut nid.szTip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
         if !hicon.is_invalid() {
             let _ = DestroyIcon(hicon);
         }
+        added
+    }
+}
+
+/// Explorer may accept the taskbar child before its notification area is ready.
+/// Probe registration without allocating icons; only recreate a missing icon.
+pub fn ensure(hwnd: HWND, tooltip: &str) -> bool {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = APP_TRAY_ICON_ID;
+        nid.uFlags = NIF_TIP | NIF_MESSAGE;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        copy_wide(tooltip, &mut nid.szTip);
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() || add(hwnd, tooltip)
     }
 }
 

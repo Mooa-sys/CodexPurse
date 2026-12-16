@@ -1,65 +1,41 @@
-# CodexPurse
+# 智量 IntelliQ v1.0.0 · 便携版使用指南
 
-**在 Windows 11 任务栏查看 Codex 剩余额度、重置时间和任务状态。**
+智量把 Codex 的剩余额度和任务状态放在 Windows 11 主屏任务栏。写代码时，按住任务栏上的胶囊就能看一眼进度，松手即可收起。看到「待确认」，双击胶囊回到 Codex。
 
-**简体中文** · [English](README.md) · [开始使用](#开始使用) · [开源与鸣谢](#开源与鸣谢)
+[产品介绍与界面预览](https://github.com/Mooa-sys/CodexPurse/blob/v1.0.0/README.md) · [下载与校验文件](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [安装与排查](https://github.com/Mooa-sys/CodexPurse/blob/v1.0.0/docs/installation.md)
 
-把任务交给 Codex 后，你可以切回编辑器继续写代码。任务栏里的小胶囊会轮流显示剩余额度和最新一轮的任务状态。看到「本轮完成」，双击胶囊就能回到 Codex 查看结果。
+## 第一次打开
 
-![CodexPurse 深浅色演示。左侧胶囊显示 5 小时额度剩余 72%，右侧提示本轮完成。展开面板还能看到周额度和重置时间。](.github/codexpurse-preview.png)
+智量适用于 Windows 11 x64。v1.0.0 未做代码签名，Windows 可能会提示发布者未知。
 
-*深色与浅色界面预览。图中的额度、重置时间和任务均为模拟数据。*
+1. 在下载目录打开 PowerShell，用 `Get-FileHash -Algorithm SHA256 .\IntelliQ-v1.0.0-windows-x64.zip` 计算下载包的哈希值，与发布页 `SHA256SUMS.txt` 中同名文件那一行对照。若只下载了 `IntelliQ.exe`，改用该文件名校验。结果不一致时请勿运行。
+2. 将压缩包完整解压，或将单独下载的程序放到准备长期保存的文件夹。在 Codex 桌面端用 ChatGPT 账户登录，再双击 `IntelliQ.exe`。无需安装。
+3. 在主屏任务栏找智量胶囊。如果没有足够的空白位置，左键点击系统托盘中的智量图标即可打开面板。图标也可能在托盘的隐藏图标菜单中。
 
-## 日常使用
+想先离线看看效果，可以在解压目录打开 PowerShell，运行 `.\IntelliQ.exe --demo --open-panel`。演示使用模拟数据，界面没有演示水印。运行 `.\IntelliQ.exe --demo --exit` 关闭演示，再双击程序即可查看自己的数据。
 
-| 想做什么 | 怎么操作 |
+## 日常操作
+
+| 想做什么 | 如何操作 |
 | --- | --- |
-| 看两个周期的额度 | 单击胶囊，查看 5 小时和每周的剩余比例、重置时间和最新任务。时间按本地时区显示。 |
-| 回到 Codex | 双击胶囊，或点击面板里的「返回 Codex」，唤起已运行的桌面应用。 |
-| 调整位置和外观 | 在主屏任务栏的空白处横向拖动胶囊。右键可切换深色或浅色主题、跟随系统或减少动画。 |
-| 任务栏拥挤时查看额度 | 单击系统托盘图标打开详情。右键可立即刷新额度或退出。 |
+| 查看重置时间 | 单击胶囊展开，再次单击收起 |
+| 只看一眼 | 按住收起的胶囊，松开即收起，完成或失败提醒仍保留 |
+| 从预览转为展开 | 保持按住，向上拖到 Q 里的 i 立正再松手 |
+| 切换额度 | 两项额度都有当前数值时，向上滚看 5 小时额度，向下滚看周额度，也可点击圆环下方的另一项额度 |
+| 回到任务 | 双击胶囊或点击「返回 Codex」，再在已打开的 Codex 窗口中选择会话 |
+| 移动位置 | 沿主屏任务栏空白区域左右拖动胶囊 |
+| 调整外观、手动刷新或退出 | 右键点击托盘图标，在菜单中选择对应操作。也可右键点击胶囊直接进入偏好设置 |
 
-额度通常每分钟刷新一次。账号只提供周额度时，胶囊会显示本周剩余比例。详情用「未提供」标记缺失的额度，用「上次」标记过期的读数。
-
-Pro 账号优先显示周额度。面板中的「没有限制」是临时文案，实际额度以 Codex 为准。
-
-## 开始使用
-
-CodexPurse 目前处于内测阶段，面向 **Windows 11 x64**，使用主屏横向任务栏。如果你已有内测便携包，请先核对随包提供的 SHA-256 校验值，再解压到新目录，运行 `codex-usage.exe`。内测包采用手动更新，请勿使用上游的安装脚本、WinGet 清单或更新程序。
-
-### 从源码运行
-
-[`demo` 分支](https://github.com/Mooa-sys/CodexPurse/tree/demo)保留早期界面演示。要体验上图界面并查看真实额度，请使用 [`dev` 分支](https://github.com/Mooa-sys/CodexPurse/tree/dev)。准备好 Git、Rust 稳定版（MSVC 工具链）、Visual Studio C++ 构建工具和 Windows SDK 后，在 PowerShell 中运行以下命令。
-
-```powershell
-git clone --branch dev https://github.com/Mooa-sys/CodexPurse.git
-Set-Location CodexPurse
-cargo build --release --locked
-```
-
-**离线预览**无需登录。运行后会直接打开演示面板。
-
-```powershell
-.\target\release\codex-usage.exe --demo --open-panel
-```
-
-要**查看自己的额度**，先登录 Codex 桌面应用。以下命令会退出演示并启动真实监测。此时在 Codex 发起新任务，就能试用状态提醒。
-
-```powershell
-.\target\release\codex-usage.exe --demo --exit
-.\target\release\codex-usage.exe
-```
+圆环显示**剩余比例**。没有数据的额度不会补成 0% 或 100%。若最新响应明确返回 Pro，5 小时位置会显示临时文案「尊贵的Pro没有限制」。实际限制以 Codex 为准。
 
 ## 数据与隐私
 
-- **额度查询**使用本机 Codex 的 `auth.json` 登录信息，向 ChatGPT 查询用量。组件不会修改凭据。该接口未公开，服务变更可能影响查询。
-- **任务状态仍属实验功能**。组件以只读方式查看本机 Codex 桌面会话记录，仅展示启动后观察到的最新一轮。收到明确的开始或完成事件才会提示。缺少信号时，仍可独立查看额度。
-- **操作留在 Codex 中**。组件不会上传会话内容、代你执行任务或批准请求。「返回 Codex」只唤起窗口，具体会话由你选择。
+正式模式读取本机的 Codex 登录凭据，向 ChatGPT 查询用量。智量只读观察本机会话记录，可能显示会话标题。它不会上传对话、运行任务或自动批准请求。分享截图或日志前请检查并遮盖私人信息，切勿发送 `auth.json` 或会话原文。
 
-## 开源与鸣谢
+任务提醒仍在实验阶段，只关注启动后观察到的最新一轮。「待确认」表示识别到了提问，请回到 Codex 回答。部分授权请求和取消操作无法识别。没有任务信号时，请在 Codex 中查看实际进度。
 
-CodexPurse 基于 [upstream-ray/codex-usage-monitor](https://github.com/upstream-ray/codex-usage-monitor)（Codex Usage）开发。感谢 **Ray** 和上游贡献者提供的 Windows 任务栏组件与 Codex 额度查询实现。
+## 更新与移除
 
-也感谢 **Craig Constable** 和 [CodeZeno/Claude-Code-Usage-Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor) 的贡献者创建原始项目。
-
-本项目沿用 [MIT 许可证](LICENSE)，保留原始版权声明 © 2025 Craig Constable。CodexPurse 独立维护，与 OpenAI 及上游项目无隶属或背书关系。
+- 智量采用手动更新。退出旧版，从 [GitHub Releases](https://github.com/Mooa-sys/CodexPurse/releases) 下载并校验新版，解压到新目录后启动。无需运行其他项目的安装或卸载脚本。
+- 移除时先退出正式与演示实例，再删除解压目录。个人设置与诊断日志单独保存在 `%LOCALAPPDATA%\IntelliQ\`，可按需保留。请保留 Codex 自己的数据目录。
+- 压缩包内的 `LICENSE`、`NOTICES.md` 和 `THIRD-PARTY-LICENSES\` 列出了项目许可和第三方声明。智量是独立维护的开源项目，与 OpenAI 无隶属关系。

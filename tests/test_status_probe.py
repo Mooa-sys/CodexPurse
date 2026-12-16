@@ -36,6 +36,17 @@ class StateTests(unittest.TestCase):
         self.r.feed(event("task_complete", 3))
         self.assertEqual(self.state(), "completed")
 
+    def test_explicit_turn_error_is_failed_and_does_not_retain_error_body(self):
+        self.r.feed(event("task_started"))
+        failed = event("task_complete", 2, error={"message": "PRIVATE_ERROR", "codex_error_info": "server_overloaded"})
+        self.assertEqual(failed["kind"], "failed")
+        self.assertNotIn("PRIVATE_ERROR", json.dumps(failed))
+        self.r.feed(failed)
+        self.r.feed(failed)
+        self.assertEqual((self.state(), self.r.alerts), ("failed", 1))
+        self.assertEqual(event("task_complete", error=None)["kind"], "completed")
+        self.assertEqual(event("task_complete", error={})["kind"], "unknown")
+
     def test_duplicate_across_history_and_live(self):
         self.r.feed(event("task_started"))
         self.r.feed(event("task_complete", 2, evidence="historical"))

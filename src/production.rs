@@ -23,8 +23,10 @@ pub struct QuotaRow {
 #[derive(Clone, Debug)]
 pub struct View {
     pub rows: [QuotaRow; 2],
+    #[cfg(test)]
     pub selected_window: usize,
-    pub quota_status: String,
+    pub quota_state: QuotaStatus,
+    pub sample_label: String,
     pub quota_status_label: String,
     pub event_status: String,
     pub scene: usize,
@@ -32,6 +34,7 @@ pub struct View {
     pub task: Option<Task>,
     pub generation: u64,
 }
+#[cfg(test)]
 impl View {
     pub fn current_remaining(&self) -> Option<f64> {
         let row = &self.rows[self.selected_window];
@@ -65,7 +68,7 @@ impl Selection {
     }
     pub fn acknowledge(&mut self, tasks: &[Task]) {
         if let Some(t) = tasks.iter().find(|t| Some(&t.key) == self.key.as_ref()) {
-            if t.status == Status::Completed {
+            if matches!(t.status, Status::Completed | Status::Failed) {
                 self.seen.insert(t.key.clone());
             }
         }
@@ -108,6 +111,7 @@ pub fn view(
         }
     };
     let rows = [row(false), row(true)];
+    #[cfg(test)]
     let selected_window = usize::from(
         rows[0].pro_unlimited_copy || (rows[0].remaining.is_none() && rows[1].remaining.is_some()),
     );
@@ -130,27 +134,39 @@ pub fn view(
         })
         .unwrap_or("");
     let quota_status_label = format!("{status}{error}");
-    let quota_status = format!("{quota_status_label} · {}", time_label(quota.last_success));
+    let sampled_at = time_label(quota.last_success);
+    let sample_label = if quota.status == QuotaStatus::Stale {
+        format!("上次更新于 {sampled_at}")
+    } else {
+        String::new()
+    };
     let event_status = match events.health {
         Health::Reading => "事件：本地记录 · 实验性",
-        Health::Quiet => "事件：无近期信号 · 状态未知",
-        Health::Unavailable => "事件：读取失联 · 状态未知",
+        Health::Quiet => "事件：无近期信号",
+        Health::Unavailable => "事件：读取失联",
         Health::Invalid => "事件：记录异常 · 请重启观察器",
     }
     .into();
-    let task = selection.choose(&events.tasks);
+    // Select the newest turn before hiding unknown states, so an older result cannot reappear.
+    let task = selection
+        .choose(&events.tasks)
+        .filter(|t| t.status != Status::Unknown);
     let seen = task
         .as_ref()
         .is_some_and(|t| selection.seen.contains(&t.key));
     let scene = task.as_ref().map_or(5, |t| match t.status {
         Status::Started => 0,
+        Status::PendingConfirmation => 1,
         Status::Completed => 3,
-        Status::Unknown => 8,
+        Status::Failed => 4,
+        Status::Unknown => 5,
     });
     View {
         rows,
+        #[cfg(test)]
         selected_window,
-        quota_status,
+        quota_state: quota.status,
+        sample_label,
         quota_status_label,
         event_status,
         scene,
@@ -322,7 +338,7 @@ mod tests {
         let v = view(&q, &events, &mut selection);
         assert_eq!(v.current_remaining(), Some(100.));
         assert!(v.event_status.contains("失联"));
-        assert!(v.quota_status.contains("已更新"));
+        assert!(v.quota_status_label.contains("已更新"));
         let previous = v.generation;
         q.observe_identity(Some("fixture-account-b".into()));
         let v = view(&q, &events, &mut selection);

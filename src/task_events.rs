@@ -1,5 +1,6 @@
 //! Experimental read-only desktop rollout adapter. No hooks, RPC or process inference.
-//! Live explicit starts and completions are actionable; old history is never replayed.
+//! Live starts, terminal errors and correlated async questions are actionable.
+//! Old history is never replayed; unverified approval transports are not inferred.
 //! Raw payloads never leave this module.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,7 +20,9 @@ const QUIET: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Started,
+    PendingConfirmation,
     Completed,
+    Failed,
     Unknown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,14 @@ struct Reducer {
     seen: HashSet<String>,
     since: SystemTime,
     capacity_lost: bool,
+    current_turn: HashMap<String, String>,
+    questions: HashMap<String, PendingQuestions>,
+}
+struct PendingQuestions {
+    task: String,
+    indexes: HashSet<usize>,
+    accepted: bool,
+    stamp: String,
 }
 impl Default for Reducer {
     fn default() -> Self {
@@ -129,6 +140,8 @@ impl Default for Reducer {
             seen: HashSet::new(),
             since: UNIX_EPOCH,
             capacity_lost: false,
+            current_turn: HashMap::new(),
+            questions: HashMap::new(),
         }
     }
 }
@@ -142,9 +155,166 @@ impl Reducer {
             task.status = Status::Unknown;
             task.tainted = true;
         }
+        self.questions
+            .retain(|_, q| self.tasks.get(&q.task).is_some_and(|t| !t.tainted));
+        self.current_turn
+            .retain(|t, _| thread.is_some_and(|id| t != id));
+    }
+    fn feed_response(&mut self, obj: &Value, thread: &str, now: Instant) {
+        let p = &obj["payload"];
+        let Some(at_stamp) = obj["timestamp"].as_str().and_then(stamp) else {
+            return;
+        };
+        let Some(at) = event_time(&at_stamp) else {
+            return;
+        };
+        if at < self.since || at > SystemTime::now() + Duration::from_secs(5) {
+            return;
+        }
+        let call_key = |call: &str| format!("{thread}:{}", digest(call));
+        match p["type"].as_str() {
+            Some("function_call") if p["name"] == "request_user_input_async" => {
+                let Some(call) = p["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 512)
+                else {
+                    return;
+                };
+                let Some(task_key) = self.current_turn.get(thread) else {
+                    return;
+                };
+                let Some(task) = self.tasks.get(task_key) else {
+                    return;
+                };
+                if task.tainted
+                    || !matches!(task.status, Status::Started | Status::Unknown)
+                    || at_stamp < task.stamp
+                {
+                    return;
+                }
+                let Some(args) = p["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                else {
+                    return;
+                };
+                let Some(questions) = args["questions"]
+                    .as_array()
+                    .filter(|q| !q.is_empty() && q.len() <= 32)
+                else {
+                    return;
+                };
+                let key = call_key(call);
+                if !self.seen.insert(format!("question:{key}")) {
+                    return;
+                }
+                if self.questions.len() >= 128 || self.seen.len() > 8192 {
+                    self.invalidate(None);
+                    self.capacity_lost = true;
+                    return;
+                }
+                // Keep only identity and question indexes, never question/answer text.
+                self.questions.insert(
+                    key,
+                    PendingQuestions {
+                        task: task_key.clone(),
+                        indexes: (0..questions.len()).collect(),
+                        accepted: false,
+                        stamp: at_stamp,
+                    },
+                );
+            }
+            Some("function_call_output") => {
+                let Some(call) = p["call_id"].as_str() else {
+                    return;
+                };
+                let key = call_key(call);
+                let Some(q) = self.questions.get_mut(&key) else {
+                    return;
+                };
+                if at_stamp < q.stamp {
+                    return;
+                }
+                let accepted = p["output"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|v| v["accepted"] == true);
+                if accepted {
+                    q.accepted = true;
+                    q.stamp = at_stamp;
+                    if let Some(task) = self.tasks.get_mut(&q.task) {
+                        task.touched = now;
+                        if !task.tainted && task.status == Status::Unknown {
+                            task.status = Status::Started;
+                        }
+                    }
+                } else {
+                    self.questions.remove(&key);
+                }
+            }
+            Some("message") if p["role"] == "user" => {
+                let Some(content) = p["content"].as_array() else {
+                    return;
+                };
+                for part in content {
+                    let Some(text) = part["text"].as_str() else {
+                        continue;
+                    };
+                    // Exact host wrapper only; ordinary prose mentioning a question is not a reply.
+                    let Some(body) = text
+                        .trim()
+                        .strip_prefix("<send_user_message_question_reply>")
+                        .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
+                    else {
+                        continue;
+                    };
+                    let Ok(replies) = serde_json::from_str::<Vec<Value>>(body) else {
+                        continue;
+                    };
+                    for reply in replies {
+                        let Some(id) = reply["questionItemId"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                        else {
+                            continue;
+                        };
+                        if id.len() != 3
+                            || id[0] != "request_user_input_async"
+                            || !reply["answer"].is_string()
+                        {
+                            continue;
+                        }
+                        let (Some(call), Some(index)) = (id[1].as_str(), id[2].as_u64()) else {
+                            continue;
+                        };
+                        let key = call_key(call);
+                        let Some(q) = self.questions.get_mut(&key) else {
+                            continue;
+                        };
+                        if !q.accepted || at_stamp < q.stamp || index >= 32 {
+                            continue;
+                        }
+                        if q.indexes.remove(&(index as usize)) {
+                            q.stamp = at_stamp.clone();
+                            if let Some(task) = self.tasks.get_mut(&q.task) {
+                                task.touched = now;
+                            }
+                        }
+                        if q.indexes.is_empty() {
+                            self.questions.remove(&key);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     fn feed(&mut self, obj: &Value, thread: &str, now: Instant) {
         if self.capacity_lost {
+            return;
+        }
+        if obj["type"] == "response_item" {
+            self.feed_response(obj, thread, now);
             return;
         }
         if obj["type"] != "event_msg" {
@@ -188,8 +358,18 @@ impl Reducer {
             return;
         }
         // Item bodies, commands and replies are excluded from identity and storage.
+        let terminal = match p.get("error") {
+            None | Some(Value::Null) => Status::Completed,
+            Some(Value::Object(error))
+                if error.get("message").is_some_and(Value::is_string)
+                    || error.contains_key("codex_error_info") =>
+            {
+                Status::Failed
+            }
+            _ => Status::Unknown,
+        };
         let event = digest(&format!(
-            "{key}:{kind}:{stamp}:{}",
+            "{key}:{kind}:{stamp}:{}:{terminal:?}",
             p["item"]["id"].as_str().unwrap_or("")
         ));
         if !self.seen.insert(event) {
@@ -208,7 +388,7 @@ impl Reducer {
         let task = self.tasks.entry(key.clone()).or_insert_with(|| Task {
             label: format!("会话 {} · 轮 {}", &thread[..6], &digest(turn)[..6]),
             title: None,
-            key,
+            key: key.clone(),
             thread: thread.into(),
             status: Status::Unknown,
             stamp: String::new(),
@@ -217,7 +397,12 @@ impl Reducer {
             round_at: at,
             touched: now,
         });
-        if stamp < task.stamp || (kind == "task_started" && task.status == Status::Completed) {
+        if stamp < task.stamp
+            || (kind == "task_started" && matches!(task.status, Status::Completed | Status::Failed))
+            || (kind == "task_complete"
+                && matches!(task.status, Status::Completed | Status::Failed)
+                && task.status != terminal)
+        {
             task.tainted = true;
         }
         if task.tainted {
@@ -230,26 +415,63 @@ impl Reducer {
         match kind {
             "task_started" => {
                 task.status = Status::Started;
+                let current = task.key.clone();
+                self.questions
+                    .retain(|_, q| !q.task.starts_with(&format!("{thread}:")) || q.task == current);
+                self.current_turn.insert(thread.to_owned(), current);
             }
             // An authoritative terminal observed after the EOF baseline stands on
             // its own. The observer may have joined while this turn was running.
             // Timestamp/identity, source loss and disorder checks still apply.
-            "task_complete" => task.status = Status::Completed,
+            "task_complete" => {
+                task.status = terminal;
+                if task.status != Status::Completed {
+                    self.questions.retain(|_, q| q.task != key);
+                }
+            }
             "turn_aborted" => {
                 task.status = Status::Unknown;
                 task.tainted = true;
+                self.questions.retain(|_, q| q.task != key);
             } // M2 not verified
             _ => {} // A failed command is not a failed turn. Items never restore unknown.
         }
+        if matches!(kind, "task_complete" | "turn_aborted")
+            && self.current_turn.get(thread) == Some(&key)
+        {
+            self.current_turn.remove(thread);
+        }
     }
     fn snapshot(&mut self, now: Instant, health: Health) -> Snapshot {
+        let waiting: HashSet<_> = self
+            .questions
+            .values()
+            .filter(|q| q.accepted)
+            .map(|q| q.task.clone())
+            .collect();
         for task in self.tasks.values_mut() {
-            if task.status == Status::Started && now.duration_since(task.touched) >= QUIET {
+            if task.status == Status::Started
+                && !waiting.contains(&task.key)
+                && now.duration_since(task.touched) >= QUIET
+            {
                 task.status = Status::Unknown; // Silence is not success; explicit terminal may still resolve it.
             }
         }
         Snapshot {
-            tasks: self.tasks.values().cloned().collect(),
+            tasks: self
+                .tasks
+                .values()
+                .cloned()
+                .map(|mut task| {
+                    if !task.tainted
+                        && matches!(task.status, Status::Started | Status::Completed)
+                        && waiting.contains(&task.key)
+                    {
+                        task.status = Status::PendingConfirmation;
+                    }
+                    task
+                })
+                .collect(),
             health,
         }
     }
@@ -522,6 +744,213 @@ mod tests {
     fn event(kind: &str, turn: &str, second: u8) -> Value {
         serde_json::json!({"type":"event_msg","timestamp":format!("2026-09-24T10:00:{second:02}.000Z"),"payload":{"type":kind,"turn_id":turn}})
     }
+    fn response(payload: Value, second: u8) -> Value {
+        serde_json::json!({"type":"response_item","timestamp":format!("2026-09-24T10:00:{second:02}.000Z"),"payload":payload})
+    }
+    fn question(call: &str, count: usize, second: u8) -> Value {
+        response(
+            serde_json::json!({"type":"function_call","name":"request_user_input_async","call_id":call,
+            "arguments":serde_json::json!({"questions":vec![serde_json::json!({"title":"fixture"});count]}).to_string()}),
+            second,
+        )
+    }
+    fn accepted(call: &str, second: u8) -> Value {
+        response(
+            serde_json::json!({"type":"function_call_output","call_id":call,"output":"{\"accepted\":true}"}),
+            second,
+        )
+    }
+    fn answer(call: &str, index: usize, second: u8) -> Value {
+        let replies = serde_json::json!([{"questionItemId":serde_json::json!(["request_user_input_async",call,index]).to_string(),"answer":"fixture"}]);
+        response(
+            serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":format!("<send_user_message_question_reply>\n{replies}\n</send_user_message_question_reply>")}]}),
+            second,
+        )
+    }
+    #[test]
+    fn pending_confirmation_correlates_partial_answers_and_does_not_clear_on_view() {
+        use crate::production::{view, Selection};
+        let mut r = Reducer::default();
+        let thread = digest("questions");
+        let now = Instant::now();
+        r.feed(&event("task_started", "a", 1), &thread, now);
+        r.feed(&question("call", 2, 2), &thread, now);
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::Started
+        );
+        r.feed(&accepted("call", 3), &thread, now);
+        let snapshot = r.snapshot(now + QUIET * 2, Health::Quiet);
+        assert_eq!(snapshot.tasks[0].status, Status::PendingConfirmation);
+        let mut selection = Selection::new();
+        let quota = crate::models::CodexSnapshot::default();
+        assert_eq!(view(&quota, &snapshot, &mut selection).scene, 1);
+        selection.acknowledge(&snapshot.tasks);
+        assert!(!view(&quota, &snapshot, &mut selection).seen);
+        r.feed(&answer("call", 0, 4), &digest("other-thread"), now);
+        r.feed(&answer("call", 0, 2), &thread, now); // before acceptance
+        assert_eq!(r.questions.values().next().unwrap().indexes.len(), 2);
+        r.feed(&answer("call", 0, 4), &thread, now);
+        r.feed(&answer("call", 0, 4), &thread, now);
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::PendingConfirmation
+        );
+        r.feed(&answer("call", 1, 5), &thread, now);
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::Started
+        );
+        r.feed(&question("call", 2, 2), &thread, now); // duplicate cannot revive
+        r.feed(&accepted("call", 3), &thread, now);
+        assert!(r.questions.is_empty());
+    }
+    #[test]
+    fn pending_confirmation_tracks_multiple_calls_and_preserves_terminal() {
+        let mut r = Reducer::default();
+        let thread = digest("questions");
+        let now = Instant::now();
+        r.feed(&event("task_started", "a", 1), &thread, now);
+        for call in ["first", "second"] {
+            r.feed(&question(call, 1, 2), &thread, now);
+            r.feed(&accepted(call, 3), &thread, now);
+        }
+        r.feed(&event("task_complete", "a", 4), &thread, now);
+        r.feed(&answer("first", 0, 5), &thread, now);
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::PendingConfirmation
+        );
+        r.feed(&answer("second", 0, 6), &thread, now);
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::Completed
+        );
+    }
+    #[test]
+    fn pending_confirmation_requires_current_turn_and_degrades_on_source_loss() {
+        let mut r = Reducer::default();
+        let thread = digest("questions");
+        let now = Instant::now();
+        r.feed(&question("old", 1, 1), &thread, now);
+        r.feed(&accepted("old", 2), &thread, now);
+        assert!(r.questions.is_empty()); // restart / missed turn association
+        r.feed(&event("task_started", "a", 3), &thread, now);
+        r.snapshot(now + QUIET, Health::Quiet);
+        r.feed(&question("new", 1, 4), &thread, now + QUIET);
+        r.feed(&accepted("new", 5), &thread, now + QUIET);
+        assert_eq!(
+            r.snapshot(now + QUIET, Health::Reading).tasks[0].status,
+            Status::PendingConfirmation
+        );
+        r.invalidate(Some(&thread));
+        r.feed(&answer("new", 0, 6), &thread, now + QUIET);
+        assert!(r.questions.is_empty());
+        assert_eq!(
+            r.snapshot(now + QUIET, Health::Unavailable).tasks[0].status,
+            Status::Unknown
+        );
+        r.feed(&event("task_started", "b", 7), &thread, now + QUIET);
+        r.feed(&question("next", 1, 8), &thread, now + QUIET);
+        r.feed(&accepted("next", 9), &thread, now + QUIET);
+        r.feed(&event("task_started", "c", 10), &thread, now + QUIET);
+        assert!(r.questions.is_empty());
+    }
+    #[test]
+    fn question_cursor_reads_real_record_shapes_without_replaying_history() {
+        use std::io::Write;
+        let now = Instant::now();
+        let path = std::env::temp_dir().join(format!(
+            "codex-question-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"session_meta","payload":{"id":"question-fixture","originator":"Codex Desktop"}})).unwrap();
+        writeln!(file, "{}", event("task_started", "old", 1)).unwrap();
+        writeln!(file, "{}", question("old", 1, 2)).unwrap();
+        writeln!(file, "{}", accepted("old", 3)).unwrap();
+        file.flush().unwrap();
+        let mut cursor = Cursor::open(&path, true).unwrap().unwrap();
+        let mut reducer = Reducer::default();
+        cursor.poll(&path, &mut reducer).unwrap();
+        assert!(reducer.tasks.is_empty());
+        writeln!(file, "{}", event("task_started", "fresh", 4)).unwrap();
+        writeln!(file, "{}", question("fresh", 1, 5)).unwrap();
+        writeln!(file, "{}", accepted("fresh", 6)).unwrap();
+        file.flush().unwrap();
+        cursor.poll(&path, &mut reducer).unwrap();
+        assert_eq!(
+            reducer
+                .snapshot(now + Duration::from_secs(1), Health::Reading)
+                .tasks[0]
+                .status,
+            Status::PendingConfirmation
+        );
+        writeln!(file, "{}", answer("fresh", 0, 7)).unwrap();
+        file.flush().unwrap();
+        cursor.poll(&path, &mut reducer).unwrap();
+        assert_eq!(
+            reducer
+                .snapshot(now + Duration::from_secs(1), Health::Reading)
+                .tasks[0]
+                .status,
+            Status::Started
+        );
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn failed_turn_error_is_not_success_and_view_acknowledges_failure() {
+        use crate::production::{view, Selection};
+        let thread = digest("failure");
+        let now = Instant::now();
+        let mut r = Reducer::default();
+        r.feed(&event("task_started", "a", 1), &thread, now);
+        r.feed(&question("call", 1, 2), &thread, now);
+        r.feed(&accepted("call", 3), &thread, now);
+        let mut failure = event("task_complete", "a", 4);
+        failure["payload"]["error"] =
+            serde_json::json!({"message":"fixture","codex_error_info":"server_overloaded"});
+        r.feed(&failure, &thread, now);
+        r.feed(&failure, &thread, now);
+        let snapshot = r.snapshot(now, Health::Reading);
+        assert_eq!(snapshot.tasks[0].status, Status::Failed);
+        assert!(r.questions.is_empty());
+        let mut selection = Selection::new();
+        let quota = crate::models::CodexSnapshot::default();
+        assert_eq!(view(&quota, &snapshot, &mut selection).scene, 4);
+        selection.acknowledge(&snapshot.tasks);
+        assert!(view(&quota, &snapshot, &mut selection).seen);
+        r.feed(&event("task_complete", "a", 4), &thread, now); // conflicting terminal at same timestamp
+        assert_eq!(
+            r.snapshot(now, Health::Reading).tasks[0].status,
+            Status::Unknown
+        );
+        for (i, error) in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!("broken"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut complete = event("task_complete", &format!("case-{i}"), 5);
+            complete["payload"]["error"] = error;
+            r.feed(&complete, &thread, now);
+            assert_eq!(
+                r.tasks[&format!("{thread}:{}", digest(&format!("case-{i}")))].status,
+                if i == 0 {
+                    Status::Completed
+                } else {
+                    Status::Unknown
+                }
+            );
+        }
+    }
     #[test]
     fn titles_match_full_thread_and_rename_without_changing_turn_status() {
         let mut r = Reducer::default();
@@ -647,8 +1076,10 @@ mod tests {
         );
         let quiet = r.snapshot(now + QUIET, Health::Quiet);
         let v = view(&quota, &quiet, &mut selection);
-        assert_eq!(v.scene, 8);
-        assert_eq!(v.task.unwrap().key, newest.key);
+        assert_eq!(v.scene, 5);
+        assert!(v.task.is_none());
+        assert_eq!(selection.key.as_ref(), Some(&newest.key));
+        assert_eq!(v.current_remaining(), None);
     }
     #[test]
     fn cursor_baseline_partial_restart_corruption_and_truncation() {

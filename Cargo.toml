@@ -1,18 +1,22 @@
 [package]
-name = "codex-usage"
-version = "1.9.1"
+name = "intelliq"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
-description = "Codex Usage"
-homepage = "https://github.com/upstream-ray/codex-usage-monitor"
-repository = "https://github.com/upstream-ray/codex-usage-monitor"
+description = "智量 IntelliQ · Codex quota and task status for the Windows 11 taskbar"
+homepage = "https://github.com/Mooa-sys/CodexPurse"
+repository = "https://github.com/Mooa-sys/CodexPurse"
+
+[[bin]]
+name = "IntelliQ"
+path = "src/main.rs"
 
 [package.metadata.winres]
-CompanyName = "Ray"
-ProductName = "Codex Usage"
-FileDescription = "Lightweight Codex usage monitor for Windows"
-OriginalFilename = "codex-usage.exe"
-InternalName = "CodexUsage"
+CompanyName = "Mooa-sys"
+ProductName = "智量 IntelliQ"
+FileDescription = "智量 IntelliQ"
+OriginalFilename = "IntelliQ.exe"
+InternalName = "IntelliQ"
 Comments = "Derived from Claude Code Usage Monitor under the MIT License"
 LegalCopyright = "Original copyright (C) 2026 Code Zeno Pty Ltd; modifications (C) 2026 Ray"
 
@@ -29,8 +33,10 @@ keyframe = "1.1.1"
 version = "0.58"
 features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

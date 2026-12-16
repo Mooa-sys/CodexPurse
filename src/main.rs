@@ -2,9 +2,12 @@
 
 mod codex_quota;
 mod demo;
+#[cfg(test)]
+#[allow(dead_code)]
 mod demo_motion;
 #[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod diagnose;
+mod intelliq;
 #[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod localization;
 #[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
@@ -14,6 +17,8 @@ mod native_interop;
 #[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod poller;
 mod production;
+mod proxy;
+mod settings;
 mod task_events;
 #[allow(dead_code)] // Legacy APIs remain available for existing regression tests.
 mod theme;
@@ -28,23 +33,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     if diagnose_enabled {
-        match diagnose::init() {
-            Ok(path) => {
-                diagnose::log(format!("startup args={args:?} log_path={}", path.display()));
-                diagnose::log(format!(
-                    "version={} install_channel={:?} executable={}",
-                    env!("CARGO_PKG_VERSION"),
-                    updater::current_install_channel(),
-                    std::env::current_exe()
-                        .map(|value| value.display().to_string())
-                        .unwrap_or_else(|error| format!("unavailable:{error}"))
-                ));
-            }
-            Err(error) => {
-                // Logging may not be available yet, but keep startup behavior unchanged.
-                let _ = error;
-            }
-        }
+        let _ = diagnose::init_mode(args.iter().any(|a| a == "--demo"));
+        diagnose::log(format!(
+            "startup version={} channel=portable",
+            env!("CARGO_PKG_VERSION")
+        ));
     }
 
     if let Some(exit_code) = updater::handle_cli_mode(&args) {

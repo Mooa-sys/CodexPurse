@@ -24,7 +24,7 @@ import uuid
 VERSION = 1
 MAX_LINE = 8 * 1024 * 1024
 TERMINAL = {"completed", "failed", "interrupted"}
-KINDS = {"started", "completed", "interrupted", "item_completed", "unknown", "source_lost"}
+KINDS = {"started", "completed", "failed", "interrupted", "item_completed", "unknown", "source_lost"}
 HOOKS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "Interrupt"}
 
 
@@ -64,6 +64,11 @@ def normalize_rollout(obj, thread, key, evidence):
     kind = {"task_started": "started", "task_complete": "completed", "turn_aborted": "interrupted", "item_completed": "item_completed"}.get(p.get("type"))
     if not kind:
         return None
+    if kind == "completed" and p.get("error") is not None:
+        error = p["error"]
+        kind = "failed" if isinstance(error, dict) and (
+            isinstance(error.get("message"), str) or "codex_error_info" in error
+        ) else "unknown"
     # A mismatched explicit thread is not merged into the file's session.
     if p.get("thread_id") and p["thread_id"] != thread:
         return None
@@ -178,7 +183,7 @@ class Replay:
             state["started"] = True
             state["started_live"] = event.get("evidence") == "live_append"
             state["state"] = "running_candidate" if event.get("evidence") == "live_append" else "unknown"
-        elif kind in {"completed", "interrupted"}:
+        elif kind in TERMINAL:
             if state["terminal"]:
                 if state["terminal"] != kind:
                     state["state"] = "unknown"

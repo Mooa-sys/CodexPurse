@@ -54,7 +54,23 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
+const PORTABLE_ONLY: bool = true;
+fn require_update_channel() -> Result<(), String> {
+    if PORTABLE_ONLY {
+        Err("IntelliQ portable: automatic updates are disabled. Verify SHA256 and replace the portable folder manually.".into())
+    } else {
+        Ok(())
+    }
+}
 pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
+    if PORTABLE_ONLY
+        && args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--apply-update" | "--update" | "--check-update"))
+    {
+        crate::diagnose::log("update blocked portable_only");
+        return Some(2);
+    }
     if args.len() == 5 && args[1] == "--apply-update" {
         let target = PathBuf::from(&args[2]);
         let source = PathBuf::from(&args[3]);
@@ -80,6 +96,7 @@ pub fn current_install_channel() -> InstallChannel {
 }
 
 pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    require_update_channel()?;
     match fetch_latest_release()? {
         Some(release) => Ok(UpdateCheckResult::Available(release)),
         None => Ok(UpdateCheckResult::UpToDate),
@@ -87,6 +104,7 @@ pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
 }
 
 pub fn begin_winget_update() -> Result<(), String> {
+    require_update_channel()?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
     let current_dir = current_exe
@@ -110,6 +128,7 @@ pub fn begin_winget_update() -> Result<(), String> {
 }
 
 pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
+    require_update_channel()?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
     ensure_target_location_writable(&current_exe)?;
@@ -658,5 +677,36 @@ mod tests {
         assert!(!backup_path_for(&target).exists());
 
         let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+#[cfg(test)]
+mod portable_policy_tests {
+    #[test]
+    fn no_update_entry_can_download_or_apply() {
+        use super::*;
+        assert!(
+            PORTABLE_ONLY,
+            "portable builds must have no active update channel"
+        );
+        assert!(check_for_updates().is_err());
+        assert!(begin_winget_update().is_err());
+        assert!(begin_self_update(&ReleaseDescriptor {
+            latest_version: "999.0.0".into(),
+            asset_url: "https://invalid.invalid/never-download".into(),
+            expected_sha256: "fixture".into(),
+        })
+        .unwrap_err()
+        .contains("IntelliQ portable"));
+        assert_eq!(
+            handle_cli_mode(&[
+                "app".into(),
+                "--apply-update".into(),
+                "target".into(),
+                "source".into(),
+                "1".into()
+            ]),
+            Some(2)
+        );
     }
 }

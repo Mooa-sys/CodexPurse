@@ -787,11 +787,11 @@ fn fetch_codex_usage_at(
     account_id: Option<&str>,
 ) -> Result<UsageData, PollError> {
     let tls = native_tls::TlsConnector::new().map_err(|_| PollError::RequestFailed)?;
-    let agent = ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
         .redirects(0)
-        .tls_connector(std::sync::Arc::new(tls))
-        .build();
+        .tls_connector(std::sync::Arc::new(tls));
+    let agent = crate::proxy::configure(builder, url)?.build();
     let mut request = agent
         .get(url)
         .set("Authorization", &format!("Bearer {token}"))

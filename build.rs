@@ -7,7 +7,7 @@ fn main() {
     let mut res = WindowsResource::new();
     let numeric_version = pack_version(version);
 
-    res.set_icon("src/icons/icon.ico")
+    res.set_icon("src/icons/IntelliQ.ico")
         .set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
