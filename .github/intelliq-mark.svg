@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 32 32" role="img" aria-label="智量 IntelliQ">
+  <g stroke="#ff5a19" fill="none" stroke-width="5.8" stroke-linecap="round">
+    <path d="M 15.97803 27.33355 A 12 12 0 1 1 27.33356 15.97803"/>
+    <path d="M 18.60269 18.60269 L 27.65000 27.65000"/>
+  </g>
+  <circle cx="12.48622" cy="12.48622" r="3" fill="#ff5a19"/>
+</svg>
