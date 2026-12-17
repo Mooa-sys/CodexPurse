@@ -1,22 +1,44 @@
 # <img src=".github/intelliq-mark.svg" width="32" height="32" alt=""> IntelliQ 智量
 
-**See your remaining Codex quota and the latest task status on the Windows 11 taskbar.**
+**Is Codex still working, or is it waiting for you?**
 
-Hand a refactor to Codex and switch back to writing tests. Hold the taskbar widget to check when your quota resets, then release it to get back to work. When Codex has a question, double-click the widget to return to the app.
+IntelliQ puts your **remaining Codex quota** and **task status** on the Windows 11 taskbar. Hold the widget to check the next reset time, then let go and keep coding.
 
-[Download v1.0.0 for Windows x64](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-windows-x64.zip) · [Release notes](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [简体中文](README.md)
+**[Download v1.0.0 Build 2 for Windows x64](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2-windows-x64.zip)** · [Release notes](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [简体中文](README.md)
 
-![The dark panel shows 72% of the five-hour quota remaining while Codex works. The light panel shows 40% of the weekly quota remaining and a question waiting for an answer.](.github/intelliq.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/peek-en.png">
+  <img src=".github/intelliq/peek-en.gif" width="944" alt="Hold the widget to peek and release to close. Drag upward until the i in the Q stands upright, then release to keep the panel open.">
+</picture>
 
-*Sample data. The orange ring shows the five-hour allowance and the purple ring shows the weekly allowance. Both show the percentage remaining. The app interface is in Simplified Chinese.*
+**Want a longer look?** Drag up while holding the widget. When the **i** inside the Q stands upright, let go. The panel stays open. For a quick peek, release without dragging to keep completion and failure reminders unread.
+
+## Quota and task status
+
+**How much is left this week?** Orange tracks your five-hour quota and purple tracks your weekly quota. When both are available, click 周剩余 below the dial or scroll down. The demo switches from 72% remaining in the five-hour window to 40% for the week. The widget follows your selection.
+
+**When do I need to step in?** When IntelliQ detects a question, the widget changes from 工作中 (working) to 待确认 (waiting for your answer). Double-click the widget or click 返回 Codex to bring the open Codex window forward, then choose the conversation to reply.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/quota.png">
+    <img width="400" src=".github/intelliq/quota.gif" alt="The light panel and taskbar widget switch between 72% remaining for five hours and 40% remaining for the week.">
+  </picture>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/status.png">
+    <img width="400" src=".github/intelliq/status.gif" alt="The dark weekly panel and taskbar widget show Codex working, waiting for an answer, resuming work and completing the turn.">
+  </picture>
+</p>
+
+*The demos use sample data. The interface is in Simplified Chinese. The dark panel shows the single-ring Pro view introduced in v1.0.0 Build 2. Task detection is experimental and can miss some events.*
 
 ## First run
 
 IntelliQ is a native Rust and Win32 app for the primary taskbar on **Windows 11 x64**. The v1.0.0 binaries are unsigned, so Windows may show an unknown publisher warning.
 
-1. Download the [portable ZIP](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-windows-x64.zip) or [standalone IntelliQ.exe](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ.exe) and the [SHA256SUMS.txt](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/SHA256SUMS.txt) file.
-2. Open PowerShell in the download folder and run `Get-FileHash -Algorithm SHA256 .\IntelliQ-v1.0.0-windows-x64.zip`. For the standalone download, use `.\IntelliQ.exe` as the file name. Check that the hash matches the line for that file before proceeding.
-3. Extract the ZIP if applicable. Sign in to the Codex desktop app with your ChatGPT account, then double-click `IntelliQ.exe`. If there is too little space on the taskbar, open IntelliQ from the system tray.
+1. Download the [portable ZIP](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2-windows-x64.zip) or [standalone IntelliQ-v1.0.0-build2.exe](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2.exe) and the [SHA256SUMS-build2.txt](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/SHA256SUMS-build2.txt) file.
+2. Open PowerShell in the download folder and run `Get-FileHash -Algorithm SHA256 .\IntelliQ-v1.0.0-build2-windows-x64.zip`. For the standalone download, use `.\IntelliQ-v1.0.0-build2.exe` as the file name. Check that the hash matches the line for that file before proceeding.
+3. Extract the ZIP into a new folder or rename the verified standalone download to `IntelliQ.exe`. Sign in to the Codex desktop app with your ChatGPT account, then double-click `IntelliQ.exe`. If there is too little space on the taskbar, open IntelliQ from the system tray.
 
 To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the app folder. Demo mode uses sample data and has no watermark. Run `.\IntelliQ.exe --demo --exit` to close it before starting IntelliQ normally.
 
@@ -37,7 +59,9 @@ To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the 
 
 **Quota** resets are shown in local time. An exhausted allowance takes priority in the collapsed widget. Missing limits are labeled unavailable. Stale values appear only in the panel as previous readings. Signing out hides the previous account’s quota.
 
-> When the latest valid usage response explicitly reports `plan_type=pro`, IntelliQ favors weekly quota and displays “尊贵的Pro没有限制” in the five-hour slot. This temporary message in v1.0.0 does not establish an unlimited entitlement. Check Codex for your actual limits.
+> **Quota display in v1.0.0 Build 2**
+>
+> IntelliQ shows only the weekly quota for all Pro plans and higher tiers. It shows the five-hour quota only when the service explicitly reports Free, Go, Plus, or a recognized Plus variant. IntelliQ never guesses an unknown plan or fills in a missing weekly value. Check Codex for your actual limits.
 
 **Task status is experimental.** IntelliQ follows the latest turn it observes after startup. It can show 工作中 (working), 待确认 (a question needs your answer), 本轮完成 (turn complete), or 执行失败 (turn failed). Some permission requests, cancellations, and interruptions may go undetected. 暂无任务信号 means there is no reliable signal. Quota tracking works independently.
 
@@ -55,15 +79,16 @@ Use `.\IntelliQ.exe --exit` to quit live mode. To start in the system tray only,
 
 ## Build from source
 
-Use the **`v1.0.0` tag** for the release or the **`dev` branch** for current development. The `demo` branch contains an earlier prototype. The repository name remains `CodexPurse`.
+Use the **`v1.0.0-build2` tag** for this update. The original `v1.0.0` tag preserves the first build. Use the **`dev` branch** for current development. The `demo` branch contains an earlier prototype. The repository name remains `CodexPurse`.
 
 On Windows x64, install Git, stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run these commands in PowerShell. The last command starts the offline preview.
 
 ```powershell
-git clone --branch v1.0.0 --depth 1 https://github.com/Mooa-sys/CodexPurse.git IntelliQ
+git clone --branch v1.0.0-build2 --depth 1 https://github.com/Mooa-sys/CodexPurse.git IntelliQ
 Set-Location .\IntelliQ
 cargo test --release --locked
 cargo build --release --locked
+.\scripts\package-release.ps1 -Tag v1.0.0 -BuildNumber 2
 .\target\release\IntelliQ.exe --demo --open-panel
 ```
 
