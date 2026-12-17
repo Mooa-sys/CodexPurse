@@ -20,7 +20,7 @@ pub enum Quota<'a> {
     Fresh(f64, &'a str),
     Old(f64, &'a str),
     Missing,
-    Pro,
+    Hidden,
 }
 #[derive(Clone, Copy)]
 pub struct Data<'a> {
@@ -85,7 +85,7 @@ impl Data<'_> {
             .unwrap_or_else(|| self.selected(weekly))
     }
     pub fn selected(&self, weekly: bool) -> usize {
-        if self.quotas[0] == Quota::Pro {
+        if self.quotas[0] == Quota::Hidden {
             return 1;
         }
         usize::from(

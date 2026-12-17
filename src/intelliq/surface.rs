@@ -158,21 +158,22 @@ fn hue(p: Palette, i: usize, k: f32) -> u32 {
     };
     mix(a, b, k)
 }
-fn band(c: &Canvas, p: Palette, i: usize, value: f32, weight: f32) {
+fn band(c: &Canvas, p: Palette, i: usize, value: f32, weight: f32, single: bool) {
     let r = 98. + 22. * weight;
-    let a = 138. + 264. * value;
+    let (start, sweep) = if single { (116., 308.) } else { (138., 264.) };
+    let a = start + sweep * value;
     let col = mix(p.accent(i), hue(p, i, value), weight);
     if weight < 1. {
         let k = 1. - weight;
-        c.arc(CX, CY, r, 138., 264., 3.5, alpha(p.track, k));
+        c.arc(CX, CY, r, start, sweep, 3.5, alpha(p.track, k));
         if value > 0. {
-            c.arc(CX, CY, r, 138., 264. * value, 3.5, alpha(p.accent(i), k));
+            c.arc(CX, CY, r, start, sweep * value, 3.5, alpha(p.accent(i), k));
         }
     }
     if weight > 0. {
         for j in 0..100 {
             let t = (j as f32 + 0.5) / 100.;
-            let point = |v| polar(CX, CY, v, 138. + 264. * t);
+            let point = |v| polar(CX, CY, v, start + sweep * t);
             let color = if t < value { hue(p, i, t) } else { p.track };
             c.line(
                 point(r - 9. * weight),
@@ -202,6 +203,7 @@ fn band(c: &Canvas, p: Palette, i: usize, value: f32, weight: f32) {
     }
 }
 fn dial(c: &Canvas, p: Palette, d: &Data, s: &Style) {
+    let single = d.quotas[0] == Quota::Hidden;
     let center = d.selected(s.turn >= 0.5);
     let other = 1 - center;
     let progress = if d.switchable() {
@@ -214,7 +216,7 @@ fn dial(c: &Canvas, p: Palette, d: &Data, s: &Style) {
         for i in [other, center] {
             if let Some(percent) = d.quotas[i].percent() {
                 let weight = if i == 1 { progress } else { 1. - progress };
-                band(c, p, i, percent as f32 / 100., weight);
+                band(c, p, i, percent as f32 / 100., weight, single);
             }
         }
     } else {
@@ -257,7 +259,7 @@ fn dial(c: &Canvas, p: Palette, d: &Data, s: &Style) {
         );
         c.mid(CX, 245. + dy, 13., Zh, p.muted, reset);
     } else {
-        let label = if d.quotas[other] == Quota::Pro {
+        let label = if single {
             "周剩余额度"
         } else {
             "剩余额度"
@@ -299,11 +301,7 @@ fn dial(c: &Canvas, p: Palette, d: &Data, s: &Style) {
             icon(c, x + 43. + lw + nw, 301.5, 16., p.muted, "swap");
             c.mid(CX, 336., 12., Zh, p.muted, reset);
         }
-        Quota::Pro => {
-            c.mid(CX, 298., 14., Zh, p.fg, "尊贵的Pro没有限制");
-            c.mid(CX, 325., 12., Zh, p.muted, "5 小时额度");
-        }
-        Quota::Old(..) => {}
+        Quota::Hidden | Quota::Old(..) => {}
         Quota::Missing => {
             if d.quotas[center].percent().is_some() {
                 c.mid(
@@ -350,35 +348,6 @@ fn footer(c: &Canvas, p: Palette, d: &Data, s: &Style) {
     c.rect(243., 381., 122., 38., 19., button);
     c.mid(293., 400., 13., Zb, p.bg, "返回 Codex");
     icon(c, 344., 400., 14., p.bg, "go");
-}
-/// A common anchor for the review stage and the desktop host. The reveal
-/// stays above the widget, even when the panel is clamped near a screen edge.
-pub fn rise(c: &Canvas, d: &Data, s: &Style, widget_x: f32, q: f32) {
-    if q == 1. {
-        shadow(c, W, H, 26., s.light, 36.);
-        panel(c, d, s);
-        return;
-    }
-    let w = BAR_W + (W - BAR_W) * q;
-    let h = BAR_H + (H - BAR_H) * q;
-    let r = 20. + 6. * q;
-    let id = c.save();
-    c.shift(widget_x * (1. - q), (H - h) + (GAP - 6.) * (1. - q));
-    shadow(c, w, h, r, s.light, 14. + q * 22.);
-    c.grad(
-        0.,
-        0.,
-        w,
-        h,
-        r,
-        Palette::new(s.light).top,
-        Palette::new(s.light).bg,
-    );
-    c.clip_round(w, h, r);
-    let scale = w / W;
-    c.scale(scale);
-    panel(c, d, s);
-    c.restore(id);
 }
 pub fn panel(c: &Canvas, d: &Data, s: &Style) {
     let p = Palette::new(s.light);
@@ -446,7 +415,11 @@ pub fn bar(c: &Canvas, d: &Data, s: &Style, lift: f32) {
             13.,
             Zh,
             p.fg,
-            d.health.label(),
+            if d.quotas[0] == Quota::Hidden && d.health == Health::Ready {
+                "周额度未提供"
+            } else {
+                d.health.label()
+            },
         );
     }
     if has_task {

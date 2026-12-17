@@ -1,14 +1,36 @@
 # <img src=".github/intelliq-mark.svg" width="32" height="32" alt=""> IntelliQ 智量
 
-**See your remaining Codex quota and the latest task status on the Windows 11 taskbar.**
+**Is Codex still working, or is it waiting for you?**
 
-Hand a refactor to Codex and switch back to writing tests. Hold the taskbar widget to check when your quota resets, then release it to get back to work. When Codex has a question, double-click the widget to return to the app.
+IntelliQ puts your **remaining Codex quota** and **task status** on the Windows 11 taskbar. Hold the widget to check the next reset time, then let go and keep coding.
 
-[Download v1.0.0 for Windows x64](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-windows-x64.zip) · [Release notes](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [简体中文](README.md)
+**[Download v1.0.0 for Windows x64](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-windows-x64.zip)** · [Release notes](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [简体中文](README.md)
 
-![The dark panel shows 72% of the five-hour quota remaining while Codex works. The light panel shows 40% of the weekly quota remaining and a question waiting for an answer.](.github/intelliq.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/peek-en.png">
+  <img src=".github/intelliq/peek-en.gif" width="944" alt="Hold the widget to peek and release to close. Drag upward until the i in the Q stands upright, then release to keep the panel open.">
+</picture>
 
-*Sample data. The orange ring shows the five-hour allowance and the purple ring shows the weekly allowance. Both show the percentage remaining. The app interface is in Simplified Chinese.*
+**Want a longer look?** Drag up while holding the widget. When the **i** inside the Q stands upright, let go. The panel stays open. For a quick peek, release without dragging to keep completion and failure reminders unread.
+
+## Quota and task status
+
+**How much is left this week?** Orange tracks your five-hour quota and purple tracks your weekly quota. When both are available, click 周剩余 below the dial or scroll down. The demo switches from 72% remaining in the five-hour window to 40% for the week. The widget follows your selection.
+
+**When do I need to step in?** When IntelliQ detects a question, the widget changes from 工作中 (working) to 待确认 (waiting for your answer). Double-click the widget or click 返回 Codex to bring the open Codex window forward, then choose the conversation to reply.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/quota.png">
+    <img width="400" src=".github/intelliq/quota.gif" alt="The light panel and taskbar widget switch between 72% remaining for five hours and 40% remaining for the week.">
+  </picture>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/status.png">
+    <img width="400" src=".github/intelliq/status.gif" alt="The dark weekly panel and taskbar widget show Codex working, waiting for an answer, resuming work and completing the turn.">
+  </picture>
+</p>
+
+*The demos use sample data. The interface is in Simplified Chinese. The single-ring Pro view is available only in development builds. Task detection is experimental and can miss some events.*
 
 ## First run
 
@@ -37,7 +59,9 @@ To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the 
 
 **Quota** resets are shown in local time. An exhausted allowance takes priority in the collapsed widget. Missing limits are labeled unavailable. Stale values appear only in the panel as previous readings. Signing out hides the previous account’s quota.
 
-> When the latest valid usage response explicitly reports `plan_type=pro`, IntelliQ favors weekly quota and displays “尊贵的Pro没有限制” in the five-hour slot. This temporary message in v1.0.0 does not establish an unlimited entitlement. Check Codex for your actual limits.
+> **Quota display in development builds (not included in v1.0.0)**
+>
+> IntelliQ shows only the weekly quota for all Pro plans and higher tiers. It shows the five-hour quota only when the service explicitly reports Free, Go, Plus, or a recognized Plus variant. IntelliQ never guesses an unknown plan or fills in a missing weekly value. Check Codex for your actual limits.
 
 **Task status is experimental.** IntelliQ follows the latest turn it observes after startup. It can show 工作中 (working), 待确认 (a question needs your answer), 本轮完成 (turn complete), or 执行失败 (turn failed). Some permission requests, cancellations, and interruptions may go undetected. 暂无任务信号 means there is no reliable signal. Quota tracking works independently.
 

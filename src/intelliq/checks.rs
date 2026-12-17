@@ -265,3 +265,125 @@ fn panel_and_widget_status_glyphs_leave_the_underlying_gradient_visible() {
         }
     }
 }
+#[test]
+fn cold_start_cost_does_not_skip_the_opening_frames() {
+    let data = fixture(1, false);
+    let mut ui = closed();
+    ui.activate(Widget, &data);
+    ui.sync_motion(0.);
+    ui.begin_reveal(0.048);
+    assert_eq!(ui.panel_alpha(), 0);
+    ui.tick(0.059, &data);
+    assert!((ui.fraction - 0.05).abs() < 0.0001);
+    assert!(ui.panel_alpha() > 0 && ui.panel_alpha() < 255);
+    ui.tick(0.27, &data);
+    assert_eq!(ui.panel_alpha(), 255);
+    assert!(!ui.animating());
+}
+#[test]
+fn reveal_timing_survives_idle_pointer_activity_and_reversals() {
+    let data = fixture(1, false);
+    let mut ui = Input::new();
+    ui.escape(&data);
+    let start = 259200.;
+    ui.sync_motion(start);
+    assert_eq!(ui.fraction, 1.);
+    ui.tick(start + 0.016, &data);
+    assert!((ui.fraction - (1. - 0.016 / 0.22)).abs() < 0.0001);
+    // Pointer events stamp style.time but cannot stall the progress clock.
+    ui.style.time = (start + 0.109) as f32;
+    ui.tick(start + 0.110, &data);
+    assert!((ui.fraction - 0.5).abs() < 0.0001);
+    ui.activate(Widget, &data);
+    ui.sync_motion(start + 0.111);
+    assert!((ui.fraction - 0.5).abs() < 0.0001);
+    ui.tick(start + 0.166, &data);
+    assert!((ui.fraction - 0.75).abs() < 0.0001);
+    ui.tick(start + 0.225, &data);
+    assert_eq!(ui.fraction, 1.);
+    assert!(!ui.pending());
+}
+#[test]
+fn keep_settings_while_closing_and_skip_motion_as_soon_as_requested() {
+    let data = fixture(1, false);
+    let mut ui = Input::new();
+    ui.activate(Settings, &data);
+    ui.activate(Widget, &data);
+    ui.sync_motion(2.);
+    ui.tick(2.1, &data);
+    assert!(ui.style.settings && ui.fraction > 0. && ui.fraction < 1.);
+    ui.style.system_reduced = true;
+    ui.sync_motion(2.11);
+    assert_eq!(ui.fraction, 0.);
+    assert!(!ui.style.settings && !ui.animating());
+    ui.activate(Widget, &data);
+    ui.sync_motion(2.12);
+    assert_eq!(ui.fraction, 1.);
+}
+#[test]
+fn deadlines_do_not_request_compositor_frames() {
+    let data = fixture(1, false);
+    let mut ui = closed();
+    ui.down(Widget, 40., 40.);
+    assert!(ui.pending() && !ui.animating());
+    ui.up(Widget, &data);
+    assert!(ui.pending() && !ui.animating());
+    ui.tick(0.26, &data);
+    assert!(ui.animating());
+    ui.tick(0.51, &data);
+    ui.notice("已刷新");
+    assert!(ui.pending() && !ui.animating());
+}
+#[test]
+fn transition_uses_native_pixels_at_rest_and_resets_between_views() {
+    use super::motion::{PanelCache, PAD};
+    use super::surface::shadow;
+    let _graphics = Engine::start();
+    let mut cache = PanelCache::default();
+    let mut ui = Input::new();
+    let data = fixture(0, false);
+    for scale in [1., 1.25, 1.5, 2.] {
+        for light in [false, true] {
+            ui.style.light = light;
+            let pad = (PAD as f32 * scale) as i32;
+            for step in [0, 8, 22, 44, 68, 84, 97, 100] {
+                ui.fraction = step as f32 / 100.;
+                ui.style.time = step as f32 / 100.;
+                let actual = cache.show(&data, &ui, scale, 74.);
+                actual.flush();
+                if step < 100 {
+                    let center = actual.w as usize / 2;
+                    let bottom = actual.h as usize - pad as usize;
+                    let at = |y: usize| actual.bytes[(y * actual.w as usize + center) * 4 + 3];
+                    assert_eq!(at(bottom - 5), 255, "empty panel at {step}");
+                    assert_eq!(at(0), 0, "dirty top margin");
+                }
+                if scale == 1. && !light {
+                    if let Some(root) = std::env::var_os("INTELLIQ_TEST_FRAMES") {
+                        std::fs::create_dir_all(&root).unwrap();
+                        actual.png(
+                            std::path::Path::new(&root)
+                                .join(format!("reveal-{step}.png"))
+                                .to_str()
+                                .unwrap(),
+                        );
+                    }
+                }
+            }
+            let rest = cache.show(&data, &ui, scale, 74.);
+            let expected = Canvas::new(rest.w, rest.h, scale);
+            expected.shift(PAD as f32, PAD as f32);
+            shadow(&expected, W, H, 26., light, 36.);
+            panel(&expected, &data, &ui.style);
+            expected.flush();
+            assert!(
+                rest.bytes == expected.bytes,
+                "mismatch at {scale} light={light}"
+            );
+            cache.invalidate();
+            let signed_out = cache.show(&fixture(9, false), &ui, scale, 74.);
+            assert!(signed_out.bytes != expected.bytes);
+            cache.hide();
+        }
+    }
+}

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaRow {
-    /// User-requested temporary copy rule, not a server unlimited entitlement.
-    pub pro_unlimited_copy: bool,
+    /// Excluded by the display policy, distinct from a missing measurement.
+    pub hidden: bool,
     pub remaining: Option<f64>,
     pub reset: String,
     pub stale: bool,
@@ -95,26 +95,26 @@ pub fn view(
     } else {
         quota.usage.as_ref()
     };
-    let row = |weekly: bool| {
-        let section = visible.map(|u| if weekly { &u.weekly } else { &u.session });
+    let windows = visible.map(|u| u.codex_windows()).unwrap_or_default();
+    let rows = windows.map(|section| {
+        let hidden = visible.is_some() && section.is_none();
         QuotaRow {
-            pro_unlimited_copy: !weekly
-                && quota
-                    .fresh_usage()
-                    .is_some_and(|u| u.codex_plan_type.as_deref() == Some("pro")),
+            hidden,
             remaining: section.and_then(|s| s.remaining_percent()),
             stale: quota.status == QuotaStatus::Stale,
-            reset: section
-                .and_then(|s| s.resets_at)
-                .map(|t| format!("{} 重置", time_label(Some(t))))
-                .unwrap_or_else(|| "重置时间未提供".into()),
+            reset: if hidden {
+                String::new()
+            } else {
+                section
+                    .and_then(|s| s.resets_at)
+                    .map(|t| format!("{} 重置", time_label(Some(t))))
+                    .unwrap_or_else(|| "重置时间未提供".into())
+            },
         }
-    };
-    let rows = [row(false), row(true)];
+    });
     #[cfg(test)]
-    let selected_window = usize::from(
-        rows[0].pro_unlimited_copy || (rows[0].remaining.is_none() && rows[1].remaining.is_some()),
-    );
+    let selected_window =
+        usize::from(rows[0].hidden || (rows[0].remaining.is_none() && rows[1].remaining.is_some()));
     let status = match quota.status {
         QuotaStatus::Loading => "额度：获取中",
         QuotaStatus::Ready => "额度：已更新",
@@ -239,7 +239,7 @@ mod tests {
     use super::*;
     use crate::models::{UsageData, UsageSection};
     #[test]
-    fn temporary_pro_copy_requires_fresh_plan_and_clears_on_account_change() {
+    fn weekly_only_applies_to_history_and_clears_on_account_change() {
         let mut q = CodexSnapshot::default();
         q.observe_identity(Some("fixture-pro-account".into()));
         let events = task_events::Snapshot {
@@ -261,14 +261,13 @@ mod tests {
                 SystemTime::now(),
             );
             let v = view(&q, &events, &mut selection);
-            assert_eq!(v.rows[0].pro_unlimited_copy, plan == Some("pro"));
-            assert!(!v.rows[1].pro_unlimited_copy);
+            assert_eq!(v.rows[0].hidden, plan != Some("plus"));
+            assert!(!v.rows[1].hidden);
             assert_eq!(v.rows[0].remaining, None);
             assert_eq!(v.current_remaining(), Some(90.));
         }
         q.usage.as_mut().unwrap().codex_plan_type = Some("pro".into());
-        // Even if a future response includes 5h data, the requested copy rule
-        // must not overwrite it or feed a fictional percentage to the capsule.
+        // Hiding a session must not modify the raw response.
         q.usage.as_mut().unwrap().session.used_percent = Some(42.);
         assert_eq!(view(&q, &events, &mut selection).selected_window, 1);
         assert_eq!(q.usage.as_ref().unwrap().session.used_percent, Some(42.));
@@ -277,12 +276,15 @@ mod tests {
             Err(crate::poller::PollError::NetworkUnavailable),
             SystemTime::now(),
         );
-        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
+        let stale = view(&q, &events, &mut selection);
+        assert!(stale.rows[0].hidden);
+        assert_eq!(stale.rows[0].remaining, None);
+        assert!(stale.rows[0].reset.is_empty());
         q.observe_identity(Some("fixture-other-account".into()));
-        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
+        assert!(!view(&q, &events, &mut selection).rows[0].hidden);
         assert!(q.usage.is_none());
         q.observe_identity(None);
-        assert!(!view(&q, &events, &mut selection).rows[0].pro_unlimited_copy);
+        assert!(!view(&q, &events, &mut selection).rows[0].hidden);
     }
     #[test]
     fn weekly_only_zero_and_missing_are_not_fabricated() {
@@ -321,7 +323,7 @@ mod tests {
         q.apply(
             q.generation,
             Ok(UsageData {
-                codex_plan_type: None,
+                codex_plan_type: Some("plus".into()),
                 session: UsageSection {
                     used_percent: Some(0.),
                     resets_at: None,

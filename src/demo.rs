@@ -5,6 +5,7 @@ use crate::intelliq::{
     ink::{Canvas, Engine, Zh},
     input::{Drag, Input, Request},
     model::{Data, Health, Quota, Target, Task},
+    motion::{PanelCache, PAD},
     surface::{self, Palette, BAR_H, BAR_W, GAP, H, W},
 };
 use crate::{diagnose, native_interop as native, theme, tray_icon};
@@ -30,10 +31,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
-const PAD: i32 = 40;
 const WIDGET_W: i32 = BAR_W as i32;
 const DEMO_QUOTAS: [f64; 7] = [72., 40., 20., 5., 1., 0., 100.];
 const TIMER_ANIMATION: usize = 50;
+const NEXT_FRAME: u32 = WM_APP + 67;
 const TIMER_LAYOUT: usize = 51;
 const TIMER_DISMISS: usize = 52;
 const TIMER_DATA: usize = 55;
@@ -120,7 +121,7 @@ pub(crate) fn fixture(scene: usize, seen: bool) -> Data<'static> {
             (d.task, d.title)
         }
         12 => {
-            d.quotas[0] = Pro;
+            d.quotas[0] = Hidden;
             (d.task, d.title)
         }
         13 => {
@@ -132,6 +133,47 @@ pub(crate) fn fixture(scene: usize, seen: bool) -> Data<'static> {
         _ => (d.task, d.title),
     };
     d
+}
+
+// Wait for the desktop compositor away from the input thread. Only one request
+// can be in flight, so a slow paint never leaves a backlog of missed frames.
+struct FrameClock {
+    tx: std::sync::mpsc::SyncSender<()>,
+    waiting: bool,
+}
+impl FrameClock {
+    fn start(host: HWND) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let recipient = host.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("display clock".into())
+            .spawn(move || unsafe {
+                let mut immediate = false;
+                while rx.recv().is_ok() {
+                    let start = Instant::now();
+                    let failed = windows::Win32::Graphics::Dwm::DwmFlush().is_err();
+                    let fast = start.elapsed() < Duration::from_micros(300);
+                    if failed || (immediate && fast) {
+                        // Some remote desktops have no active compositor.
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                    immediate = fast;
+                    if HOST_WINDOW.load(Ordering::Relaxed) != recipient
+                        || PostMessageW(HWND(recipient as _), NEXT_FRAME, WPARAM(0), LPARAM(0))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        Self { tx, waiting: false }
+    }
+    fn request(&mut self) -> bool {
+        if !self.waiting {
+            self.waiting = self.tx.try_send(()).is_ok();
+        }
+        self.waiting
+    }
 }
 
 struct State {
@@ -154,7 +196,9 @@ struct State {
     taskbar: RECT,
     gaps: Vec<(i32, i32)>,
     panel_bounds: RECT,
-    panel_cache: Option<Canvas>,
+    panel_cache: PanelCache,
+    buffers: [Option<BackBuffer>; 2],
+    frames: FrameClock,
     frame_ms: u32,
     dismiss_timer: bool,
     paint_counts: [u64; 2],
@@ -604,7 +648,7 @@ unsafe fn position_panel(panel: HWND) {
     if native::get_window_rect_safe(panel) != Some(target) || read(|s| s.panel_bounds != bounds) {
         edit(|s| {
             s.panel_bounds = bounds;
-            s.panel_cache = None;
+            s.panel_cache.invalidate();
         });
         let _ = SetWindowPos(
             panel,
@@ -632,11 +676,13 @@ fn clock() {
     edit(|s| s.ui.style.time = s.start.elapsed().as_secs_f32());
 }
 unsafe fn sync_animation_timers() {
-    let (host, old, ms, dismiss, open) = read(|s| {
+    let (host, old, ms, dismiss, open) = edit(|s| {
         let wave = !s.ui.style.still()
             && (s.available || s.ui.open && !s.ui.style.settings)
             && s.data().task == Task::Working;
-        let ms = if s.ui.pending() {
+        let ms = if s.ui.animating() && s.frames.request() {
+            0
+        } else if s.ui.pending() {
             16
         } else if wave {
             50
@@ -662,7 +708,7 @@ unsafe fn sync_animation_timers() {
         edit(|s| s.dismiss_timer = open);
     }
 }
-unsafe fn redraw(wave_only: bool) {
+unsafe fn redraw(wave_only: bool, paint_widget: bool) {
     let (widget, panel, available, visible, settings) = read(|s| {
         (
             s.widget,
@@ -672,28 +718,62 @@ unsafe fn redraw(wave_only: bool) {
             s.ui.style.settings,
         )
     });
-    if available && !widget.is_invalid() {
+    if paint_widget && available && !widget.is_invalid() {
         let _ = InvalidateRect(widget, None, false);
     }
     if visible {
-        if !wave_only {
-            edit(|s| s.panel_cache = None);
-        }
         if !IsWindowVisible(panel).as_bool() {
             position_panel(panel);
+            // Submit the starting pixels before showing the reused layered
+            // window. The cold first render must not consume transition time.
+            present(panel);
+            edit(|s| s.ui.begin_reveal(s.start.elapsed().as_secs_f64()));
             let _ = ShowWindow(panel, SW_SHOWNOACTIVATE);
-        }
-        if !wave_only || !settings {
+        } else if !wave_only || !settings {
             let _ = InvalidateRect(panel, None, false);
         }
     } else if IsWindowVisible(panel).as_bool() {
-        edit(|s| s.panel_cache = None);
+        edit(|s| {
+            s.panel_cache.hide();
+            s.buffers[1] = None;
+        });
         let _ = ShowWindow(panel, SW_HIDE);
     }
     sync_animation_timers();
 }
 unsafe fn invalidate() {
-    redraw(false);
+    edit(|s| s.ui.sync_motion(s.start.elapsed().as_secs_f64()));
+    redraw(false, true);
+}
+unsafe fn animate() {
+    let (before, now, wave) = read(|s| {
+        (
+            s.ui,
+            s.start.elapsed().as_secs_f64(),
+            s.data().task == Task::Working && !s.ui.style.still(),
+        )
+    });
+    let req = input(|ui, d| ui.tick(now, d));
+    if req != Request::None {
+        handle(req, Target::Nothing, before.open);
+    } else {
+        let after = read(|s| s.ui);
+        let changing = before.animating()
+            || after.animating()
+            || before.display() != after.display()
+            || before.style.notice != after.style.notice
+            || (before.style.refresh > 0.) != (after.style.refresh > 0.);
+        if changing || wave {
+            let bar = before.lift != after.lift
+                || (before.style.turn >= 0.5) != (after.style.turn >= 0.5)
+                || wave
+                    && (!changing
+                        || (before.style.time * 20.) as u64 != (after.style.time * 20.) as u64);
+            redraw(!changing, bar);
+        } else {
+            sync_animation_timers();
+        }
+    }
 }
 unsafe fn focus_panel() {
     let panel = read(|s| s.panel);
@@ -802,6 +882,7 @@ unsafe fn scene(i: usize) {
     edit(|s| {
         s.ui.cancel();
         s.scene = i;
+        s.panel_cache.invalidate();
         s.seen = false;
         s.quota_index = 0;
         s.ui.weekly = false;
@@ -816,6 +897,7 @@ unsafe fn cycle_demo_quota(reverse: bool) {
     edit(|s| {
         let n = DEMO_QUOTAS.len();
         s.quota_index = (s.quota_index + if reverse { n - 1 } else { 1 }) % n;
+        s.panel_cache.invalidate();
     });
     invalidate();
 }
@@ -1098,6 +1180,9 @@ unsafe fn update_live() {
                         .map(|t| (&t.key, &t.title, t.status, &t.label))
         });
         s.live = Some(view);
+        if changed {
+            s.panel_cache.invalidate();
+        }
         changed
     });
     if changed {
@@ -1116,34 +1201,22 @@ unsafe fn update_live() {
     }
 }
 
-fn render(s: &mut State, widget: bool) -> Canvas {
+fn render(s: &mut State, widget: bool) -> windows::core::Result<BackBuffer> {
     let k = s.factor();
     let style = &s.ui.style;
+    let previous = s.buffers[usize::from(!widget)].take();
     if widget {
         let c = Canvas::new(scale(WIDGET_W, s.dpi), scale(BAR_H as i32, s.dpi), k);
         surface::bar(&c, &s.data(), style, s.ui.lift);
-        return c;
+        return BackBuffer::prepare(previous, &c);
     }
-    if let Some(c) = s.panel_cache.take() {
-        if !style.settings {
-            surface::redraw_panel_status(&c, &s.data(), style);
-        }
-        return c;
-    }
-    let pad = scale(PAD, s.dpi);
-    let c = Canvas::new(
-        scale(W as i32, s.dpi) + 2 * pad,
-        scale(H as i32, s.dpi) + 2 * pad,
-        k,
-    );
-    c.shift(pad as f32 / k, pad as f32 / k);
     let x = if s.available {
         (s.widget_rect.left - s.panel_bounds.left) as f32 / k
     } else {
         (W - BAR_W) * 0.5
     };
-    let q = 1. - (1. - s.ui.fraction).powi(3);
-    surface::rise(&c, &s.data(), style, x, q);
+    let mut cache = std::mem::take(&mut s.panel_cache);
+    let c = cache.show(&s.data(), &s.ui, k, x);
     let p = Palette::new(style.light);
     if s.ui.drag == Drag::Peek && s.ui.fraction > 0.85 {
         let t = s.ui.lift;
@@ -1163,7 +1236,7 @@ fn render(s: &mut State, widget: bool) -> Canvas {
             },
         );
         icon(
-            &c,
+            c,
             xx - if t >= 1. { 42. } else { 68. },
             y - 12.5,
             13.,
@@ -1178,11 +1251,17 @@ fn render(s: &mut State, widget: bool) -> Canvas {
         c.rect(W / 2. - 132., -35., 264., 30., 15., p.bg);
         c.mid(W / 2., -20., 12., Zh, p.fg, style.notice);
     }
-    c
+    let buffer = BackBuffer::prepare(previous, c);
+    s.panel_cache = cache;
+    buffer
 }
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     BeginPaint(hwnd, &mut ps);
+    present(hwnd);
+    let _ = EndPaint(hwnd, &ps);
+}
+unsafe fn present(hwnd: HWND) {
     let widget = read(|s| s.widget == hwnd);
     let active = read(|s| {
         if widget {
@@ -1192,17 +1271,23 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
     if active {
-        let c = edit(|s| {
+        let buffer = edit(|s| {
             s.paint_counts[usize::from(!widget)] += 1;
             render(s, widget)
         });
-        c.flush();
-        let result = submit(hwnd, &c);
+        // Submit without borrowing the window state. Win32 can re-enter proc().
+        let result = buffer.and_then(|buffer| {
+            let alpha = if widget {
+                255
+            } else {
+                read(|s| s.ui.panel_alpha())
+            };
+            let result = present_surface(hwnd, buffer.dc, buffer.size, alpha);
+            edit(|s| s.buffers[usize::from(!widget)] = Some(buffer));
+            result
+        });
         let ok = result.is_ok();
         let changed = edit(|s| {
-            if !widget && s.ui.fraction == 1. && s.ui.drag != Drag::Peek {
-                s.panel_cache = Some(c);
-            }
             let last = if widget {
                 &mut s.widget_surface_ok
             } else {
@@ -1219,39 +1304,82 @@ unsafe fn paint(hwnd: HWND) {
             ));
         }
     }
-    let _ = EndPaint(hwnd, &ps);
 }
 // GDI+ draws premultiplied BGRA into a top-down bitmap. Publish it as-is,
 // including antialiased corners and the soft popup shadow.
-unsafe fn submit(hwnd: HWND, c: &Canvas) -> windows::core::Result<()> {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: c.w,
-            biHeight: -c.h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-    std::ptr::copy_nonoverlapping(c.bytes.as_ptr(), bits.cast(), c.bytes.len());
-    let dc = CreateCompatibleDC(None);
-    let old = SelectObject(dc, bitmap);
-    let result = present_widget_surface(hwnd, dc, SIZE { cx: c.w, cy: c.h });
-    SelectObject(dc, old);
-    let _ = DeleteObject(bitmap);
-    let _ = DeleteDC(dc);
-    result
+struct BackBuffer {
+    size: SIZE,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    dc: HDC,
+    bits: *mut u8,
 }
-unsafe fn present_widget_surface(hwnd: HWND, source: HDC, size: SIZE) -> windows::core::Result<()> {
+impl BackBuffer {
+    fn prepare(previous: Option<Self>, c: &Canvas) -> windows::core::Result<Self> {
+        c.flush();
+        let size = SIZE { cx: c.w, cy: c.h };
+        let buffer = match previous {
+            Some(buffer) if buffer.size == size => buffer,
+            _ => unsafe { Self::allocate(size)? },
+        };
+        unsafe { std::ptr::copy_nonoverlapping(c.bytes.as_ptr(), buffer.bits, c.bytes.len()) };
+        Ok(buffer)
+    }
+    unsafe fn allocate(size: SIZE) -> windows::core::Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            let _ = DeleteObject(bitmap);
+            return Err(windows::core::Error::from_win32());
+        }
+        let old = SelectObject(dc, bitmap);
+        let buffer = Self {
+            size,
+            bitmap,
+            old,
+            dc,
+            bits: bits.cast(),
+        };
+        if old.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+        Ok(buffer)
+    }
+}
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+unsafe fn present_surface(
+    hwnd: HWND,
+    source: HDC,
+    size: SIZE,
+    opacity: u8,
+) -> windows::core::Result<()> {
     let alpha = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: opacity,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     UpdateLayeredWindow(
@@ -1407,17 +1535,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             update_live();
             return LRESULT(0);
         }
-        WM_TIMER if host && wp.0 == TIMER_ANIMATION => {
-            if read(|s| s.frame_ms == 0) {
-                return LRESULT(0);
+        NEXT_FRAME if host => {
+            edit(|s| s.frames.waiting = false);
+            if read(|s| s.ui.animating()) {
+                animate();
             }
-            let (was, pending, now) =
-                read(|s| (s.ui.open, s.ui.pending(), s.start.elapsed().as_secs_f32()));
-            let req = input(|ui, d| ui.tick(now, d));
-            if req != Request::None {
-                handle(req, Target::Nothing, was);
-            } else {
-                redraw(!pending);
+            return LRESULT(0);
+        }
+        WM_TIMER if host && wp.0 == TIMER_ANIMATION => {
+            if read(|s| s.frame_ms != 0) {
+                animate();
             }
             return LRESULT(0);
         }
@@ -1823,7 +1950,9 @@ pub fn run(args: &[String]) {
                 taskbar: RECT::default(),
                 gaps: Vec::new(),
                 panel_bounds: RECT::default(),
-                panel_cache: None,
+                panel_cache: PanelCache::default(),
+                buffers: [None, None],
+                frames: FrameClock::start(host),
                 frame_ms: 0,
                 dismiss_timer: false,
                 paint_counts: [0, 0],
@@ -1892,20 +2021,25 @@ mod tests {
                     turn: j as f32,
                     ..Default::default()
                 };
-                let data = fixture(j, false);
-                for (piece, w, h) in [("bar", BAR_W, BAR_H), ("panel", W, H)] {
-                    let c = Canvas::new((w * k).round() as i32, (h * k).round() as i32, k);
-                    if piece == "bar" {
-                        surface::bar(&c, &data, &style, 0.);
-                    } else {
-                        surface::panel(&c, &data, &style);
+                for (scene, prefix) in [
+                    (j, format!("{mode}-{dpi}")),
+                    (12, format!("pro-{mode}-{dpi}")),
+                ] {
+                    let data = fixture(scene, false);
+                    for (piece, w, h) in [("bar", BAR_W, BAR_H), ("panel", W, H)] {
+                        let c = Canvas::new((w * k).round() as i32, (h * k).round() as i32, k);
+                        if piece == "bar" {
+                            surface::bar(&c, &data, &style, 0.);
+                        } else {
+                            surface::panel(&c, &data, &style);
+                        }
+                        c.png(
+                            std::path::Path::new(&root)
+                                .join(format!("{prefix}-{piece}.png"))
+                                .to_str()
+                                .unwrap(),
+                        );
                     }
-                    c.png(
-                        std::path::Path::new(&root)
-                            .join(format!("{mode}-{dpi}-{piece}.png"))
-                            .to_str()
-                            .unwrap(),
-                    );
                 }
             }
         }
@@ -2177,14 +2311,14 @@ mod tests {
             std::ptr::write_bytes(pixels as *mut u8, 255, 80 * 32 * 4);
             let previous_bitmap = SelectObject(surface, bitmap);
             let size = SIZE { cx: 80, cy: 32 };
-            present_widget_surface(widget, surface, size).unwrap();
+            present_surface(widget, surface, size, 255).unwrap();
             // Mixing the former attributes-based redirection with explicit
             // submission is rejected by Windows; the capsule must use one path.
             SetLayeredWindowAttributes(widget, COLORREF(0), 255, LWA_ALPHA).unwrap();
-            assert!(present_widget_surface(widget, surface, size).is_err());
+            assert!(present_surface(widget, surface, size, 255).is_err());
             SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style);
             SetWindowLongPtrW(widget, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
-            present_widget_surface(widget, surface, size).unwrap();
+            present_surface(widget, surface, size, 255).unwrap();
             for _ in 0..10 {
                 SetWindowPos(
                     bar,
@@ -2196,7 +2330,7 @@ mod tests {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
                 .unwrap();
-                present_widget_surface(widget, surface, size).unwrap();
+                present_surface(widget, surface, size, 255).unwrap();
                 assert_eq!(WindowFromPoint(POINT { x: 48, y: 48 }), widget);
             }
             SelectObject(surface, previous_bitmap);

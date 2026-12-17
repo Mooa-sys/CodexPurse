@@ -4,6 +4,39 @@ use Target::*;
 pub const LATCH: f32 = 76.;
 pub const HOLD: f32 = 0.24;
 const TRANSIT: f32 = 0.22;
+// Track elapsed transition time independently of pointer and keyboard timestamps.
+// A reversal starts at the last displayed position and covers only the remaining distance.
+#[derive(Clone, Copy, Default)]
+struct Travel {
+    origin: f32,
+    start: f64,
+    to: bool,
+    running: bool,
+}
+impl Travel {
+    fn sample(&mut self, now: f64, value: &mut f32, to: bool, duration: f32, still: bool) {
+        let end = u8::from(to) as f32;
+        if still || *value == end {
+            *value = end;
+            self.running = false;
+        } else if !self.running || self.to != to {
+            *self = Self {
+                origin: *value,
+                start: now,
+                to,
+                running: true,
+            };
+        } else {
+            let delta = (now - self.start).max(0.) as f32 / duration;
+            *value = if to {
+                (self.origin + delta).min(1.)
+            } else {
+                (self.origin - delta).max(0.)
+            };
+            self.running = *value != end;
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Drag {
     #[default]
@@ -25,6 +58,8 @@ pub struct Input {
     pub style: Style,
     pub open: bool,
     pub fraction: f32,
+    reveal: Travel,
+    flip: Travel,
     pub weekly: bool,
     pub drag: Drag,
     pub lift: f32,
@@ -40,13 +75,6 @@ pub struct Input {
     wheel: i32,
     pending_click: Option<f32>,
     pub double_delay: f32,
-}
-fn approach(x: f32, b: bool, change: f32) -> f32 {
-    if b {
-        (x + change).min(1.)
-    } else {
-        (x - change).max(0.)
-    }
 }
 impl Input {
     pub fn new() -> Self {
@@ -64,21 +92,54 @@ impl Input {
     pub fn display(&self) -> bool {
         self.open || self.drag == Drag::Peek
     }
-    pub fn pending(&self) -> bool {
-        self.drag == Drag::Start
-            || self.settle.is_some()
-            || self.pending_click.is_some()
+    pub fn animating(&self) -> bool {
+        self.settle.is_some()
             || self.fraction != self.display() as u8 as f32
             || self.style.turn != self.weekly as u8 as f32
+            || (self.refresh_start.is_some() && !self.style.still())
+    }
+    pub fn pending(&self) -> bool {
+        self.animating()
+            || self.drag == Drag::Start
+            || self.pending_click.is_some()
             || !self.style.notice.is_empty()
             || self.refresh_start.is_some()
+    }
+    pub fn sync_motion(&mut self, now: f64) {
+        let show = self.display();
+        let still = self.style.still();
+        self.reveal
+            .sample(now, &mut self.fraction, show, TRANSIT, still);
+        self.flip
+            .sample(now, &mut self.style.turn, self.weekly, 0.28, still);
+        if !show && self.fraction == 0. {
+            self.style.settings = false;
+        }
+    }
+    /// The first visible frame starts the animation, not the earlier request
+    /// to allocate a window, initialize fonts and prepare the native surface.
+    pub fn begin_reveal(&mut self, now: f64) {
+        if self.display() && !self.style.still() {
+            self.fraction = 0.;
+            self.reveal = Travel {
+                origin: 0.,
+                start: now,
+                to: true,
+                running: true,
+            };
+        }
+    }
+    pub fn panel_alpha(&self) -> u8 {
+        let t = (self.fraction * 5.).min(1.);
+        (255. * t * t * (3. - 2. * t)).round() as u8
     }
     pub fn notice(&mut self, s: &'static str) {
         self.style.notice = s;
         self.notified = self.style.time;
     }
-    pub fn tick(&mut self, now: f32, d: &Data) -> Request {
-        let dt = (now - self.style.time).clamp(0., 0.1);
+    pub fn tick(&mut self, timestamp: impl Into<f64>, d: &Data) -> Request {
+        let timestamp = timestamp.into();
+        let now = timestamp as f32;
         self.style.time = now;
         if let Some((start, initial)) = self.settle {
             let t = ((now - start) / 0.14).clamp(0., 1.);
@@ -111,29 +172,17 @@ impl Input {
         if !d.switchable() {
             self.weekly = false;
         }
-        self.fraction = approach(
-            self.fraction,
-            self.display(),
-            if self.style.still() { 1. } else { dt / TRANSIT },
-        );
-        self.style.turn = approach(
-            self.style.turn,
-            self.weekly,
-            if self.style.still() { 1. } else { dt / 0.28 },
-        );
-        if self.fraction == 0. {
-            self.style.settings = false;
-        }
+        self.sync_motion(timestamp);
         req
     }
     pub fn activate(&mut self, id: Target, d: &Data) -> Request {
         match id {
             Widget => {
                 self.open = !self.open;
-                self.style.settings = false;
                 self.style.notice = "";
                 self.style.focus = Nothing;
                 if self.open {
+                    self.style.settings = false;
                     return Request::Read;
                 }
             }

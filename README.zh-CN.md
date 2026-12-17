@@ -1,8 +1,8 @@
 # 智量 IntelliQ v1.0.0 · 便携版使用指南
 
-智量把 Codex 的剩余额度和任务状态放在 Windows 11 主屏任务栏。写代码时，按住任务栏上的胶囊就能看一眼进度，松手即可收起。看到「待确认」，双击胶囊回到 Codex。
+智量把 Codex 的剩余额度和任务状态放进 Windows 11 主屏任务栏。按住胶囊看重置时间，松手收起。想让面板保持展开，就向上拖到标志里的 **i** 立正再松手。看到「待确认」时，双击胶囊回到已打开的 Codex 窗口，选择会话作答。
 
-[产品介绍与界面预览](https://github.com/Mooa-sys/CodexPurse/blob/v1.0.0/README.md) · [下载与校验文件](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [安装与排查](https://github.com/Mooa-sys/CodexPurse/blob/v1.0.0/docs/installation.md)
+[产品介绍与交互演示](https://github.com/Mooa-sys/CodexPurse/blob/dev/README.md) · [下载与校验文件](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [安装与排查](https://github.com/Mooa-sys/CodexPurse/blob/v1.0.0/docs/installation.md)
 
 ## 第一次打开
 
@@ -26,7 +26,11 @@
 | 移动位置 | 沿主屏任务栏空白区域左右拖动胶囊 |
 | 调整外观、手动刷新或退出 | 右键点击托盘图标，在菜单中选择对应操作。也可右键点击胶囊直接进入偏好设置 |
 
-圆环显示**剩余比例**。没有数据的额度不会补成 0% 或 100%。若最新响应明确返回 Pro，5 小时位置会显示临时文案「尊贵的Pro没有限制」。实际限制以 Codex 为准。
+圆环显示**剩余比例**。没有数据的额度不会补成 0% 或 100%。
+
+> **开发版的额度显示规则（v1.0.0 未包含）**
+>
+> Pro 系列及以上套餐只显示周额度。仅当服务明确返回 Free、Go、Plus 或可识别的 Plus 变体时，智量才显示 5 小时额度。套餐未知时不推断等级，周额度缺失时不补值。实际使用限制以 Codex 为准。
 
 ## 数据与隐私
 

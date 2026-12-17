@@ -257,12 +257,45 @@ impl Canvas {
             p
         }
     }
-    pub fn clip_round(&self, w: f32, h: f32, r: f32) {
+    /// Crop a uniformly scaled panel to the current reveal height. Both pieces
+    /// use the same pixel grid. The lower rounded edge and shadow stay intact.
+    pub fn reveal(&self, source: &Canvas, x: i32, y: i32, zoom: f32, cut: i32, bottom: i32) {
+        let state = self.save();
         unsafe {
-            let p = self.path(0., 0., w, h, r);
-            GdipSetClipPath(self.g, p, CombineModeIntersect);
-            GdipDeletePath(p);
+            GdipResetWorldTransform(self.g);
+            GdipGraphicsClear(self.g, 0);
+            GdipSetInterpolationMode(self.g, InterpolationModeBilinear);
+            GdipSetCompositingMode(self.g, CompositingModeSourceCopy);
+            let width = (source.w as f32 * zoom).round() as i32;
+            let top = (cut as f32 * zoom).round() as i32;
+            for (src_y, src_h, dst_y, dst_h) in [
+                (0, cut, y, top),
+                (
+                    source.h - bottom,
+                    bottom,
+                    y + top,
+                    (bottom as f32 * zoom).round() as i32,
+                ),
+            ] {
+                GdipDrawImageRectRectI(
+                    self.g,
+                    source.bitmap.cast(),
+                    x,
+                    dst_y,
+                    width,
+                    dst_h,
+                    0,
+                    src_y,
+                    source.w,
+                    src_h,
+                    UnitPixel,
+                    std::ptr::null(),
+                    0,
+                    null_mut(),
+                );
+            }
         }
+        self.restore(state);
     }
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
         unsafe {

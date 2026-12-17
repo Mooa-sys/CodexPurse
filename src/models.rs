@@ -21,6 +21,20 @@ pub struct UsageData {
     pub weekly: UsageSection,
 }
 
+impl UsageData {
+    /// IntelliQ's display policy, independent of upstream entitlements. Keep the
+    /// raw response intact, but only use a five-hour window on a confirmed tier.
+    /// Both freshness checks and presentation must use the same windows.
+    pub fn codex_windows(&self) -> [Option<&UsageSection>; 2] {
+        let five_hour = self.codex_plan_type.as_deref().is_some_and(|plan| {
+            ["free", "go", "plus", "edu_plus", "sci_plus"]
+                .iter()
+                .any(|tier| plan.trim().eq_ignore_ascii_case(tier))
+        });
+        [five_hour.then_some(&self.session), Some(&self.weekly)]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppUsageData {
     pub claude_code: Option<UsageData>,
@@ -101,8 +115,11 @@ impl CodexSnapshot {
         }
         match result {
             Ok(usage) => {
-                self.status = if usage.session.used_percent.is_some()
-                    || usage.weekly.used_percent.is_some()
+                self.status = if usage
+                    .codex_windows()
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w.used_percent.is_some())
                 {
                     QuotaStatus::Ready
                 } else {
@@ -144,8 +161,9 @@ impl CodexSnapshot {
                 .map_or(true, |age| age >= CODEX_STALE_AFTER)
         });
         let reset = self.usage.as_ref().is_some_and(|u| {
-            [&u.session, &u.weekly]
-                .iter()
+            u.codex_windows()
+                .into_iter()
+                .flatten()
                 .any(|s| s.used_percent.is_some() && s.resets_at.is_some_and(|t| t <= now))
         });
         if aged || reset {
@@ -171,7 +189,7 @@ mod tests {
 
     fn data(used: f64) -> UsageData {
         UsageData {
-            codex_plan_type: None,
+            codex_plan_type: Some("plus".into()),
             session: UsageSection {
                 used_percent: Some(used),
                 resets_at: None,
@@ -185,6 +203,25 @@ mod tests {
         snapshot
     }
 
+    #[test]
+    fn hidden_session_never_invalidates_a_fresh_week_or_makes_an_empty_week_ready() {
+        let mut snapshot = account();
+        for plan in ["pro", "prolite", "promax", "enterprise", "unknown"] {
+            let mut usage = data(100.);
+            usage.codex_plan_type = Some(plan.into());
+            usage.session.resets_at = Some(UNIX_EPOCH);
+            snapshot.apply(snapshot.generation, Ok(usage.clone()), UNIX_EPOCH);
+            assert_eq!(snapshot.status, QuotaStatus::Unavailable);
+            usage.weekly = UsageSection {
+                used_percent: Some(25.),
+                resets_at: Some(UNIX_EPOCH + Duration::from_secs(60)),
+            };
+            snapshot.apply(snapshot.generation, Ok(usage), UNIX_EPOCH);
+            assert_eq!(snapshot.status, QuotaStatus::Ready);
+            assert!(!snapshot.expire(UNIX_EPOCH + Duration::from_secs(59)));
+            assert!(snapshot.expire(UNIX_EPOCH + Duration::from_secs(60)));
+        }
+    }
     #[test]
     fn genuine_zero_and_hundred_are_distinct_from_absent() {
         assert_eq!(UsageSection::default().remaining_percent(), None);

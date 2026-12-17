@@ -178,6 +178,7 @@ mod tests {
                     Err(poller::PollError::NetworkUnavailable)
                 } else {
                     Ok(UsageData {
+                        codex_plan_type: Some("plus".into()),
                         session: UsageSection {
                             used_percent: Some(37.),
                             resets_at: None,
@@ -255,7 +256,7 @@ mod tests {
                     }
                 }
                 Ok(UsageData {
-                    codex_plan_type: None,
+                    codex_plan_type: Some("plus".into()),
                     session: UsageSection {
                         used_percent: Some(if index == 0 { 10. } else { 80. }),
                         resets_at: None,

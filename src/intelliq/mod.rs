@@ -5,6 +5,7 @@ pub mod glyph;
 pub mod ink;
 pub mod input;
 pub mod model;
+pub mod motion;
 pub mod surface;
 
 #[cfg(test)]

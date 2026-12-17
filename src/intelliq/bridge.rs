@@ -35,8 +35,8 @@ pub fn live(view: &View) -> Data<'_> {
         QuotaStatus::Stale => Health::Stale,
     };
     let quotas = view.rows.each_ref().map(|row| {
-        if health == Health::Ready && row.pro_unlimited_copy {
-            return Quota::Pro;
+        if row.hidden {
+            return Quota::Hidden;
         }
         let Some(value) = row.remaining.filter(|v| (0.0..=100.0).contains(v)) else {
             return Quota::Missing;
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn remaining_is_converted_once_and_only_real_zero_overrides_the_selection() {
-        let v = view(&snapshot(Some(28.), Some(60.), None));
+        let v = view(&snapshot(Some(28.), Some(60.), Some("plus")));
         let data = live(&v);
         assert_eq!(data.quotas[0], Quota::Fresh(72., "重置时间未提供"));
         assert_eq!(data.quotas[1].percent(), Some(40.));
@@ -107,12 +107,12 @@ mod tests {
         assert_eq!(data.task, Task::None);
         assert!(!data.seen);
 
-        let v = view(&snapshot(Some(99.9), Some(0.1), None));
+        let v = view(&snapshot(Some(99.9), Some(0.1), Some("plus")));
         let data = live(&v);
         assert_eq!(percentage(data.quotas[0].percent().unwrap()), "<1");
         assert_eq!(percentage(data.quotas[1].percent().unwrap()), ">99");
         assert_eq!(data.compact_index(true), 1);
-        let v = view(&snapshot(Some(0.), Some(100.), None));
+        let v = view(&snapshot(Some(0.), Some(100.), Some("plus")));
         let data = live(&v);
         assert_eq!(percentage(data.quotas[0].percent().unwrap()), "100");
         assert_eq!(percentage(data.quotas[1].percent().unwrap()), "0");
@@ -121,13 +121,13 @@ mod tests {
 
     #[test]
     fn missing_or_invalid_windows_never_become_balances() {
-        let v = view(&snapshot(None, Some(20.), None));
+        let v = view(&snapshot(None, Some(20.), Some("plus")));
         let data = live(&v);
         assert_eq!(data.quotas[0], Quota::Missing);
         assert_eq!(data.selected(false), 1);
         assert!(!data.switchable());
         for absent in [None, Some(-1.), Some(f64::NAN), Some(101.)] {
-            let v = view(&snapshot(absent, None, None));
+            let v = view(&snapshot(absent, None, Some("plus")));
             assert_eq!(live(&v).quotas, [Quota::Missing; 2]);
             assert_eq!(live(&v).health.label(), "未提供");
         }
@@ -144,7 +144,7 @@ mod tests {
                 "上次    5 小时剩余 72%     ·     周剩余 40%",
             ),
         ] {
-            let mut q = snapshot(session, weekly, None);
+            let mut q = snapshot(session, weekly, Some("plus"));
             q.expire(q.last_success.unwrap() + CODEX_STALE_AFTER);
             let v = view(&q);
             let data = live(&v);
@@ -157,12 +157,12 @@ mod tests {
     }
 
     #[test]
-    fn pro_copy_requires_a_fresh_plan_and_never_substitutes_for_weekly_data() {
+    fn pro_never_substitutes_hidden_session_for_missing_or_stale_weekly_data() {
         for weekly in [None, Some(60.)] {
             let mut q = snapshot(Some(100.), weekly, Some("pro"));
             let v = view(&q);
             let data = live(&v);
-            assert_eq!(data.quotas[0], Quota::Pro);
+            assert_eq!(data.quotas[0], Quota::Hidden);
             assert_eq!(data.compact_index(false), 1);
             assert_eq!(data.quotas[1].percent(), weekly.map(|_| 40.));
             assert!(!data.switchable());
@@ -173,10 +173,58 @@ mod tests {
             );
             let v = view(&q);
             assert_eq!(live(&v).health, Health::Stale);
-            assert_ne!(live(&v).quotas[0], Quota::Pro);
+            let stale = live(&v);
+            assert_eq!(stale.quotas[0], Quota::Hidden);
+            assert_eq!(
+                stale.history().map(|(_, line)| line),
+                weekly.map(|_| "上次    周剩余 40%".to_owned())
+            );
         }
         let v = view(&snapshot(None, None, Some("pro")));
-        assert_eq!(live(&v).quotas, [Quota::Pro, Quota::Missing]);
+        assert_eq!(live(&v).quotas, [Quota::Hidden, Quota::Missing]);
+    }
+
+    #[test]
+    fn only_confirmed_lower_plans_expose_a_five_hour_window() {
+        for plan in ["free", "Go", " PLUS ", "edu_plus", "sci_plus"] {
+            let v = view(&snapshot(Some(100.), Some(60.), Some(plan)));
+            let data = live(&v);
+            assert_eq!(data.quotas[0].percent(), Some(0.));
+            assert!(data.switchable());
+            assert_eq!(data.compact_index(true), 0);
+        }
+        for plan in [
+            Some("pro"),
+            Some("ProLite"),
+            Some("promax"),
+            Some("business"),
+            Some("enterprise"),
+            Some("edu_pro"),
+            Some("future"),
+            None,
+        ] {
+            let v = view(&snapshot(Some(100.), Some(60.), plan));
+            let data = live(&v);
+            assert_eq!(data.quotas[0], Quota::Hidden);
+            assert_eq!(data.quotas[1].percent(), Some(40.));
+            assert!(!data.switchable());
+            assert_eq!(data.compact_index(false), 1);
+            assert_eq!(data.selected(true), 1);
+        }
+    }
+
+    #[test]
+    fn plan_change_updates_the_display_in_both_directions() {
+        let mut q = snapshot(Some(55.), Some(25.), Some("plus"));
+        for plan in ["plus", "pro", "free"] {
+            let mut usage = q.usage.clone().unwrap();
+            usage.codex_plan_type = Some(plan.into());
+            q.apply(q.generation, Ok(usage), SystemTime::now());
+            let v = view(&q);
+            let data = live(&v);
+            assert_eq!(data.switchable(), plan != "pro");
+            assert_eq!(data.quotas[1].percent(), Some(75.));
+        }
     }
 
     #[test]
