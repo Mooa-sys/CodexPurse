@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    if: github.repository == 'Mooa-sys/CodexPurse' && github.event.deleted == false
+    if: github.repository == 'Mooa-sys/IntelliQ' && github.event.created == true
     runs-on: windows-latest
     permissions:
       contents: write
@@ -22,7 +22,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Require a release commit on master
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to commits on master.' }
 
       - name: Check release notes
         run: |

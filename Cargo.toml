@@ -1,11 +1,11 @@
 [package]
 name = "intelliq"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 description = "智量 IntelliQ · Codex quota and task status for the Windows 11 taskbar"
-homepage = "https://github.com/Mooa-sys/CodexPurse"
-repository = "https://github.com/Mooa-sys/CodexPurse"
+homepage = "https://github.com/Mooa-sys/IntelliQ"
+repository = "https://github.com/Mooa-sys/IntelliQ"
 
 [[bin]]
 name = "IntelliQ"

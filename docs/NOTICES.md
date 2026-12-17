@@ -1,6 +1,6 @@
 # IntelliQ · 智量
 
-IntelliQ is an independent Windows taskbar monitor for Codex, developed in [Mooa-sys/CodexPurse](https://github.com/Mooa-sys/CodexPurse).
+IntelliQ is an independent Windows taskbar monitor for Codex, developed in [Mooa-sys/IntelliQ](https://github.com/Mooa-sys/IntelliQ).
 
 ## Credits
 

@@ -5,19 +5,13 @@ param(
     [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')]
     [string]$Tag,
     [string]$Executable = (Join-Path $PSScriptRoot '..\target\release\IntelliQ.exe'),
-    [string]$OutputDirectory,
-    [ValidateRange(1, 9999)]
-    [int]$BuildNumber = 1
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\target\dist\$Tag")
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $Exe = Get-Item -LiteralPath $Executable
-# Additional builds share the release page. Keep the first set of downloads intact.
-$Suffix = if ($BuildNumber -gt 1) { "-build$BuildNumber" } else { '' }
-$StandaloneName = if ($Suffix) { "IntelliQ-$Tag$Suffix.exe" } else { 'IntelliQ.exe' }
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $Root "target\dist\$Tag$Suffix" }
 $Destination = [IO.Path]::GetFullPath($OutputDirectory, $PWD.Path)
 if (Test-Path -LiteralPath $Destination) { throw "Choose a new output directory: $Destination" }
 
@@ -75,7 +69,7 @@ $Files.Add('THIRD-PARTY-LICENSES/DEPENDENCIES.json', [Text.Encoding]::UTF8.GetBy
 
 # Fix entry order and dates so packaging the same inputs twice gives the same ZIP.
 $null = New-Item -ItemType Directory -Path $Destination
-$ArchiveName = "IntelliQ-$Tag$Suffix-windows-x64.zip"
+$ArchiveName = "IntelliQ-$Tag-windows-x64.zip"
 $ArchivePath = Join-Path $Destination $ArchiveName
 $Archive = [IO.Compression.ZipFile]::Open($ArchivePath, [IO.Compression.ZipArchiveMode]::Create)
 try {
@@ -98,11 +92,11 @@ try {
     }
 } finally { $Archive.Dispose() }
 
-[IO.File]::WriteAllBytes((Join-Path $Destination $StandaloneName), $Bytes)
-$Checksums = foreach ($Name in @($ArchiveName, $StandaloneName)) {
+[IO.File]::WriteAllBytes((Join-Path $Destination 'IntelliQ.exe'), $Bytes)
+$Checksums = foreach ($Name in @($ArchiveName, 'IntelliQ.exe')) {
     $Hash = Get-FileHash -LiteralPath (Join-Path $Destination $Name) -Algorithm SHA256
     "$($Hash.Hash.ToLowerInvariant())  $Name"
 }
-$Checksums | Set-Content -LiteralPath (Join-Path $Destination "SHA256SUMS$Suffix.txt") -Encoding ascii
+$Checksums | Set-Content -LiteralPath (Join-Path $Destination 'SHA256SUMS.txt') -Encoding ascii
 Write-Output "Verified $($Files.Count) ZIP entries from $($Inventory.Count) dependencies and IntelliQ $Tag."
 Write-Output $Checksums

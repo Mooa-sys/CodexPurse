@@ -1,17 +1,17 @@
-# 智量 IntelliQ v1.0.0 Build 2 安装与故障排查
+# 智量 IntelliQ v1.0.1 安装与故障排查
 
-[产品介绍](../README.md) · [便携版使用指南](../README.zh-CN.md) · [v1.0.0 发布页](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0)
+[产品介绍](../README.md) · [便携版使用指南](../README.zh-CN.md) · [v1.0.1 发布页](https://github.com/Mooa-sys/IntelliQ/releases/tag/v1.0.1)
 
-智量面向 **Windows 11 x64**，通过 ZIP 压缩包或独立可执行文件分发。查看个人额度需要在 Codex 桌面端用 ChatGPT 账户登录。离线体验可直接使用演示模式。v1.0.0 未做代码签名，Windows 可能会提示发布者未知。
+智量面向 **Windows 11 x64**，通过 ZIP 压缩包或独立可执行文件分发。查看个人额度需要在 Codex 桌面端用 ChatGPT 账户登录。离线体验可直接使用演示模式。v1.0.1 未做代码签名，Windows 可能会提示发布者未知。
 
 ## 下载并校验
 
-从发布页下载 `IntelliQ-v1.0.0-build2-windows-x64.zip` 和 `SHA256SUMS-build2.txt`，保留原文件名。在下载目录打开 PowerShell，复制整个代码块运行。若下载的是独立程序，把第一行的文件名换成 `IntelliQ-v1.0.0-build2.exe`。
+从发布页下载 `IntelliQ-v1.0.1-windows-x64.zip` 和 `SHA256SUMS.txt`，保留原文件名。在下载目录打开 PowerShell，复制整个代码块运行。若下载的是独立程序，把第一行的文件名换成 `IntelliQ.exe`。
 
 ```powershell
-$file = 'IntelliQ-v1.0.0-build2-windows-x64.zip'
+$file = 'IntelliQ-v1.0.1-windows-x64.zip'
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-$checksums = Get-Content -LiteralPath .\SHA256SUMS-build2.txt -ErrorAction Stop
+$checksums = Get-Content -LiteralPath .\SHA256SUMS.txt -ErrorAction Stop
 if ($checksums -notcontains "$hash  $file") {
     throw "SHA-256 校验失败，请勿运行 $file"
 } else {
@@ -21,7 +21,7 @@ if ($checksums -notcontains "$hash  $file") {
 
 遇到错误或哈希不一致时，请停止操作，确认两个文件来自同一版本并重新下载。
 
-校验通过后将 ZIP 完整解压到新文件夹，双击 `IntelliQ.exe` 启动。使用独立程序时，请在校验后将文件重命名为 `IntelliQ.exe`，以便使用下文的命令。无需运行安装脚本。
+校验通过后将 ZIP 完整解压到新文件夹，双击 `IntelliQ.exe` 启动。独立程序校验通过后可直接启动。无需运行安装脚本。
 
 ## 启动与退出
 
@@ -68,6 +68,6 @@ if ($checksums -notcontains "$hash  $file") {
 
 ## 更新与移除
 
-- **更新**时从 [GitHub Releases](https://github.com/Mooa-sys/CodexPurse/releases) 手动下载并校验新版。退出旧实例，将新版解压到新目录后运行。设置与程序文件分开保存。
+- **更新**时从 [GitHub Releases](https://github.com/Mooa-sys/IntelliQ/releases) 手动下载并校验新版。退出旧实例，将新版解压到新目录后运行。设置与程序文件分开保存。
 - **移除**时退出正式和演示实例，删除智量的解压目录或独立程序。若也想移除偏好和日志，可另行清理智量数据目录。请保留 Codex 的 `.codex` 或 `CODEX_HOME` 目录。
 - 上游项目的安装器、卸载脚本和 WinGet 包均不适用于智量。

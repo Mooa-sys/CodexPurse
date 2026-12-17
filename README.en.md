@@ -4,7 +4,7 @@
 
 IntelliQ puts your **remaining Codex quota** and **task status** on the Windows 11 taskbar. Hold the widget to check the next reset time, then let go and keep coding.
 
-**[Download v1.0.0 Build 2 for Windows x64](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2-windows-x64.zip)** · [Release notes](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0) · [简体中文](README.md)
+**[Download v1.0.1 for Windows x64](https://github.com/Mooa-sys/IntelliQ/releases/download/v1.0.1/IntelliQ-v1.0.1-windows-x64.zip)** · [Release notes](https://github.com/Mooa-sys/IntelliQ/releases/tag/v1.0.1) · [简体中文](README.md)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset=".github/intelliq/peek-en.png">
@@ -30,15 +30,15 @@ IntelliQ puts your **remaining Codex quota** and **task status** on the Windows 
   </picture>
 </p>
 
-*The demos use sample data. The interface is in Simplified Chinese. The dark panel shows the single-ring Pro view introduced in v1.0.0 Build 2. Task detection is experimental and can miss some events.*
+*The demos use sample data. The interface is in Simplified Chinese. The dark panel shows the single-ring Pro view introduced in v1.0.1. Task detection is experimental and can miss some events.*
 
 ## First run
 
-IntelliQ is a native Rust and Win32 app for the primary taskbar on **Windows 11 x64**. The v1.0.0 binaries are unsigned, so Windows may show an unknown publisher warning.
+IntelliQ is a native Rust and Win32 app for the primary taskbar on **Windows 11 x64**. The v1.0.1 binaries are unsigned, so Windows may show an unknown publisher warning.
 
-1. Download the [portable ZIP](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2-windows-x64.zip) or [standalone IntelliQ-v1.0.0-build2.exe](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/IntelliQ-v1.0.0-build2.exe) and the [SHA256SUMS-build2.txt](https://github.com/Mooa-sys/CodexPurse/releases/download/v1.0.0/SHA256SUMS-build2.txt) file.
-2. Open PowerShell in the download folder and run `Get-FileHash -Algorithm SHA256 .\IntelliQ-v1.0.0-build2-windows-x64.zip`. For the standalone download, use `.\IntelliQ-v1.0.0-build2.exe` as the file name. Check that the hash matches the line for that file before proceeding.
-3. Extract the ZIP into a new folder or rename the verified standalone download to `IntelliQ.exe`. Sign in to the Codex desktop app with your ChatGPT account, then double-click `IntelliQ.exe`. If there is too little space on the taskbar, open IntelliQ from the system tray.
+1. Download the [portable ZIP](https://github.com/Mooa-sys/IntelliQ/releases/download/v1.0.1/IntelliQ-v1.0.1-windows-x64.zip) or [standalone IntelliQ.exe](https://github.com/Mooa-sys/IntelliQ/releases/download/v1.0.1/IntelliQ.exe) and the [SHA256SUMS.txt](https://github.com/Mooa-sys/IntelliQ/releases/download/v1.0.1/SHA256SUMS.txt) file.
+2. Open PowerShell in the download folder and run `Get-FileHash -Algorithm SHA256 .\IntelliQ-v1.0.1-windows-x64.zip`. For the standalone download, use `.\IntelliQ.exe` as the file name. Check that the hash matches the line for that file before proceeding.
+3. If you downloaded the ZIP, extract it into a new folder. Sign in to the Codex desktop app with your ChatGPT account, then double-click `IntelliQ.exe`. If there is too little space on the taskbar, open IntelliQ from the system tray.
 
 To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the app folder. Demo mode uses sample data and has no watermark. Run `.\IntelliQ.exe --demo --exit` to close it before starting IntelliQ normally.
 
@@ -59,7 +59,7 @@ To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the 
 
 **Quota** resets are shown in local time. An exhausted allowance takes priority in the collapsed widget. Missing limits are labeled unavailable. Stale values appear only in the panel as previous readings. Signing out hides the previous account’s quota.
 
-> **Quota display in v1.0.0 Build 2**
+> **Quota display in v1.0.1**
 >
 > IntelliQ shows only the weekly quota for all Pro plans and higher tiers. It shows the five-hour quota only when the service explicitly reports Free, Go, Plus, or a recognized Plus variant. IntelliQ never guesses an unknown plan or fills in a missing weekly value. Check Codex for your actual limits.
 
@@ -73,22 +73,22 @@ To try the interface offline, run `.\IntelliQ.exe --demo --open-panel` from the 
 
 ## Updates and troubleshooting
 
-Download and verify new versions from [GitHub Releases](https://github.com/Mooa-sys/CodexPurse/releases), quit the old copy, and extract the new one into a separate folder. Updates are manual. The upstream installer and WinGet package belong to a different app.
+Download and verify new versions from [GitHub Releases](https://github.com/Mooa-sys/IntelliQ/releases), quit the old copy, and extract the new one into a separate folder. Updates are manual. The upstream installer and WinGet package belong to a different app.
 
 Use `.\IntelliQ.exe --exit` to quit live mode. To start in the system tray only, run `.\IntelliQ.exe --tray-only`. To collect a local log, quit the app and restart with `.\IntelliQ.exe --diagnose`. Review `%LOCALAPPDATA%\IntelliQ\diagnostic.log` for private information before sharing any excerpts.
 
 ## Build from source
 
-Use the **`v1.0.0-build2` tag** for this update. The original `v1.0.0` tag preserves the first build. Use the **`dev` branch** for current development. The `demo` branch contains an earlier prototype. The repository name remains `CodexPurse`.
+**All releases come from the default branch, `master`.** Development happens on `dev`, and `demo` preserves the original prototype. Check out the `v1.0.1` tag to build this release.
 
 On Windows x64, install Git, stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run these commands in PowerShell. The last command starts the offline preview.
 
 ```powershell
-git clone --branch v1.0.0-build2 --depth 1 https://github.com/Mooa-sys/CodexPurse.git IntelliQ
+git clone --branch v1.0.1 --depth 1 https://github.com/Mooa-sys/IntelliQ.git IntelliQ
 Set-Location .\IntelliQ
 cargo test --release --locked
 cargo build --release --locked
-.\scripts\package-release.ps1 -Tag v1.0.0 -BuildNumber 2
+.\scripts\package-release.ps1 -Tag v1.0.1
 .\target\release\IntelliQ.exe --demo --open-panel
 ```
 
