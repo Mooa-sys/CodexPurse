@@ -1,4 +1,4 @@
-# 智量 IntelliQ v1.0.0 安装与故障排查
+# 智量 IntelliQ v1.0.0 Build 2 安装与故障排查
 
 [产品介绍](../README.md) · [便携版使用指南](../README.zh-CN.md) · [v1.0.0 发布页](https://github.com/Mooa-sys/CodexPurse/releases/tag/v1.0.0)
 
@@ -6,12 +6,12 @@
 
 ## 下载并校验
 
-从发布页下载 `IntelliQ-v1.0.0-windows-x64.zip` 和 `SHA256SUMS.txt`，保留原文件名。在下载目录打开 PowerShell，复制整个代码块运行。若下载的是独立程序，把第一行的文件名换成 `IntelliQ.exe`。
+从发布页下载 `IntelliQ-v1.0.0-build2-windows-x64.zip` 和 `SHA256SUMS-build2.txt`，保留原文件名。在下载目录打开 PowerShell，复制整个代码块运行。若下载的是独立程序，把第一行的文件名换成 `IntelliQ-v1.0.0-build2.exe`。
 
 ```powershell
-$file = 'IntelliQ-v1.0.0-windows-x64.zip'
+$file = 'IntelliQ-v1.0.0-build2-windows-x64.zip'
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-$checksums = Get-Content -LiteralPath .\SHA256SUMS.txt -ErrorAction Stop
+$checksums = Get-Content -LiteralPath .\SHA256SUMS-build2.txt -ErrorAction Stop
 if ($checksums -notcontains "$hash  $file") {
     throw "SHA-256 校验失败，请勿运行 $file"
 } else {
@@ -21,7 +21,7 @@ if ($checksums -notcontains "$hash  $file") {
 
 遇到错误或哈希不一致时，请停止操作，确认两个文件来自同一版本并重新下载。
 
-校验通过后将 ZIP 完整解压到新文件夹，双击 `IntelliQ.exe` 启动。使用独立程序时，可直接将它放到准备长期保存的目录运行。无需运行安装脚本。
+校验通过后将 ZIP 完整解压到新文件夹，双击 `IntelliQ.exe` 启动。使用独立程序时，请在校验后将文件重命名为 `IntelliQ.exe`，以便使用下文的命令。无需运行安装脚本。
 
 ## 启动与退出
 
